@@ -551,7 +551,7 @@ def buy_line(f, ticket):
 
 
 def event_block(f, ticket=None, with_note=True):
-    players = f"👥 {f['cap']} players" if f["cap"] else "👥 cap not listed"
+    players = (f"👥 {f['registered']}/{f['cap']} players" if f["cap"] else "👥 cap not listed")
     lines = [
         store_line(f),
         f"🕑 {time_line(f)} · {players} · {status_badge(f, ticket)}" + (" · 🏅 LQ" if f.get("lq") else ""),

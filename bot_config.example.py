@@ -67,12 +67,13 @@ LQ_MENTION = ""
 LQ_TEMPLATES = {}
 REGULAR_TEMPLATES = {}
 
-# Home areas. Each event goes on the first board whose drive limit (minutes)
-# it fits. everyone_max_cap: @everyone at or below this cap, else `ping`.
+# Home areas. Each event goes in the first section ("board") whose drive limit
+# (minutes) it fits; the optional third value is the section colour.
+# everyone_max_cap: @everyone at or below this cap, else `ping`.
 LQ_ZONES = [
     # {"name": "Home", "lat": 0.0, "lon": 0.0, "search_miles": 100,
     #  "everyone_max_cap": 20, "ping": LQ_MENTION,
-    #  "boards": [(60, "Local"), (240, "Drivable")]},
+    #  "boards": [(60, "Local", 0xF0B232), (240, "Drivable", 0x00A8FC)]},
 ]
 
 LQ_CHECK_EVERY_MIN = 55

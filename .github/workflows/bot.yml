@@ -1,0 +1,56 @@
+name: Play Hub alerts
+
+# Times are Pacific (daylight saving handled automatically). Runs start a few
+# minutes past the quarter hour, where GitHub is less likely to delay or skip
+# them.
+#   12 AM - 7 AM        off
+#   7 AM - 11 AM        every 30 min   (Saturday: until 10:30)
+#   Sat 10:30 AM - 1:30 PM  every 10 min
+#   11 AM - 10 PM       every 15 min   (Saturday: from 1:30 PM)
+#   10 PM - 12 AM       every 30 min
+on:
+  # Schedule turns on at cutover from the old bot (so the two never double-post).
+  workflow_dispatch: {}       # "Run workflow" button for a manual check
+
+permissions:
+  contents: read
+  actions: write   # lets the keepalive step stop GitHub pausing the schedule
+
+concurrency:
+  group: playhub-alerts
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      # Settings and memory live in a private repo (repository variable
+      # PRIVATE_REPO, read/write token in the PRIVATE_REPO_TOKEN secret).
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.PRIVATE_REPO }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: private
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install helpers
+        run: pip install --quiet beautifulsoup4
+      - name: Check Play Hub
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          LQ_WEBHOOK_URL: ${{ secrets.LQ_WEBHOOK_URL }}
+          BOT_PRIVATE_DIR: private
+        run: python bot.py
+      - name: Save memory to the private repo
+        if: always()
+        working-directory: private
+        run: |
+          git config user.name "playhub-alerts"
+          git config user.email "playhub-alerts@users.noreply.github.com"
+          git add data/setchamps_state.json
+          git diff --cached --quiet || (git commit -q -m "bot state" && git pull -q --rebase && git push -q)
+      - name: Keep the schedule from being paused
+        uses: liskin/gh-workflow-keepalive@v1

@@ -199,7 +199,9 @@ def board_message(boards):
         embeds[i]["description"] = desc.split("\n-# …")[0] + f"\n-# …{cut} more on Play Hub"
     for x in embeds:
         x.pop("_cut", None)
-    return {"content": content, "embeds": embeds, "allowed_mentions": {"parse": []}}
+    # flags 0: the old list messages were posted with link previews (embeds)
+    # switched off, and that setting stays on a message until it's cleared.
+    return {"content": content, "embeds": embeds, "allowed_mentions": {"parse": []}, "flags": 0}
 
 
 def update_message(lq, payload):
@@ -225,7 +227,10 @@ def update_message(lq, payload):
     mid = lq.get("message_id")
     if mid:
         try:
-            bot.discord("PATCH", f"{WEBHOOK}/messages/{mid}", payload)
+            r = bot.discord("PATCH", f"{WEBHOOK}/messages/{mid}", payload)
+            lq["last_edit"] = {"at": bot.now_iso(), "flags": r.get("flags"),
+                               "embeds": len(r.get("embeds") or []),
+                               "content_chars": len(r.get("content") or "")}
             return
         except urllib.error.HTTPError as err:
             if err.code not in (403, 404):

@@ -9,8 +9,30 @@ name: Play Hub alerts
 #   11 AM - 10 PM       every 15 min   (Saturday: from 1:30 PM)
 #   10 PM - 12 AM       every 30 min
 on:
-  # Schedule turns on at cutover from the old bot (so the two never double-post).
+  schedule:
+    # Sunday-Friday
+    - cron: "3,33 7-10 * * 0-5"
+      timezone: "America/Los_Angeles"
+    - cron: "3,18,33,48 11-21 * * 0-5"
+      timezone: "America/Los_Angeles"
+    # Saturday
+    - cron: "3,33 7-9 * * 6"
+      timezone: "America/Los_Angeles"
+    - cron: "3,33,43,53 10 * * 6"
+      timezone: "America/Los_Angeles"
+    - cron: "3,13,23,33,43,53 11-12 * * 6"
+      timezone: "America/Los_Angeles"
+    - cron: "3,13,23,33,48 13 * * 6"
+      timezone: "America/Los_Angeles"
+    - cron: "3,18,33,48 14-21 * * 6"
+      timezone: "America/Los_Angeles"
+    # Every day, late evening
+    - cron: "3,33 22-23 * * *"
+      timezone: "America/Los_Angeles"
   workflow_dispatch: {}       # "Run workflow" button for a manual check
+  push:                       # also check right after the code changes
+    branches: [main]
+    paths: [bot.py, lq.py, .github/workflows/bot.yml]
 
 permissions:
   contents: read

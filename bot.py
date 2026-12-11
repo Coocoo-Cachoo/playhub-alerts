@@ -26,7 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # so this code can be public while store notes and rules stay private.
 PRIVATE_DIR = os.environ.get("BOT_PRIVATE_DIR", "").strip()
 if PRIVATE_DIR and os.path.exists(os.path.join(PRIVATE_DIR, "bot_config.py")):
-    sys.path.insert(0, os.path.abspath(PRIVATE_DIR))
+    sys.path.append(os.path.abspath(PRIVATE_DIR))  # after this folder: our own code wins
 else:
     PRIVATE_DIR = HERE
 import bot_config as C  # noqa: E402

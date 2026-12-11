@@ -4,8 +4,8 @@ About once an hour, reads Play Hub around each home area in
 bot_config.LQ_ZONES, finds Set Champs carrying a Local Qualifier template, and
 posts to the LQ channel's webhook (LQ_WEBHOOK_URL):
 
-  - one list per board in LQ_ZONES that the bot keeps editing, one line
-    per event
+  - one list message the bot keeps editing, with a section per board in
+    LQ_ZONES
   - a one-line alert for a new LQ Set Champ, pinged by that area's rules
   - an LQ Set Champ that was cancelled, or that lost its LQ template
   - a Set Champ template the bot has never seen (often a new season's LQ
@@ -138,36 +138,91 @@ def event_line(f, e, mins, show_drive):
     return " · ".join(bits)
 
 
-def board_text(title, items, show_drive):
-    """items: [(facts, event, mins)] → one message, grouped by day."""
-    head = (f"## {title}\n-# 🟢 open · ⏳ not open yet · 🔴 full · "
-            f"updated <t:{int(time.time())}:R>")
-    if not items:
-        return head + "\n\nNone right now."
-    lines, day = [], None
-    for f, e, mins in sorted(items, key=lambda x: x[0]["start"]):
-        d = f["start"].astimezone(f["tz"]).date()
-        if d != day:
-            lines.append(f"\n**{d.strftime('%a, %b')} {d.day}**")
-            day = d
-        lines.append(event_line(f, e, mins, show_drive))
-    out = head
-    for i, line in enumerate(lines):
-        rest = len(lines) - i
-        if len(out) + len(line) + 60 > 2000:
-            return out + f"\n-# …and more on Play Hub ({rest} lines cut)"
-        out += "\n" + line
+def boards_in_order():
+    """[(title, color, show_drive)] in config order. A board's drive time is
+    shown when it isn't the first board of its area."""
+    out = []
+    for z in C.LQ_ZONES:
+        for i, b in enumerate(z["boards"]):
+            color = b[2] if len(b) > 2 else C.DEFAULT_COLORS[len(out) % len(C.DEFAULT_COLORS)]
+            out.append((b[1], color, i > 0))
     return out
 
 
-def update_board(lq, title, text):
-    """Edit this board's message in place, or post it if it's missing."""
-    boards = lq.setdefault("boards", {})
-    payload = {"content": text, "allowed_mentions": {"parse": []}, "flags": 4}
+def event_block(f, e, mins, show_drive):
+    fee = e.get("cost_in_cents")
+    status = "🔴 Full" if f["full"] else "🟢 Open" if f["rph_open"] else "⏳ Not open"
+    cap = f"👥 {f['registered']}/{f['cap']}" if f["cap"] else "👥 cap ?"
+    head = f"**{bot.display_name(f['store'])}**"
+    if f["city"] and bot.norm(f["city"]) not in [bot.norm(c) for c in C.LOCAL_CITIES]:
+        head += f" · {f['city']}"
+    bits = [f"🕑 {bot.time_line(f)}", cap, status]
+    if fee:
+        bits.append(f"${fee / 100:.0f}")
+    if show_drive:
+        bits.append(f"🚗 {fmt_drive(mins)}")
+    bits.append(f"[Play Hub]({f['url']})")
+    return head + "\n" + " · ".join(bits)
+
+
+def board_embed(title, color, items, show_drive):
+    """One embed per board, Set Champs style: day headers, two lines per event."""
+    emb = {"title": f"{title} ({len(items)})", "color": color}
+    if not items:
+        emb["description"] = "None right now."
+        return emb, []
+    days = []
+    for f, e, mins in sorted(items, key=lambda x: x[0]["start"]):
+        d = f["start"].astimezone(bot.HOME).date()
+        if not days or days[-1][0] != d:
+            days.append((d, []))
+        days[-1][1].append(event_block(f, e, mins, show_drive))
+    parts = [bot.day_header(d) + "\n" + "\n\n".join(blocks) for d, blocks in days]
+    emb["description"] = "\n\n".join(parts)
+    return emb, parts
+
+
+def board_message(boards):
+    content = (f"# 🏅 Local Qualifier Set Champs\n"
+               f"-# {getattr(C, 'TIME_NOTE', 'Times are local time')} · "
+               f"Updated <t:{int(time.time())}:R>")
+    built = [(board_embed(t, c, boards[t], sd)) for t, c, sd in boards_in_order()]
+    embeds = [emb for emb, _ in built]
+    # Discord: 4096 characters per embed, 6000 across a message. Trim the
+    # longest list's latest events until it fits.
+    size = lambda: sum(len(x.get("title", "")) + len(x["description"]) for x in embeds)
+    while size() > 5800 or any(len(x["description"]) > 4000 for x in embeds):
+        i = max(range(len(embeds)), key=lambda k: len(embeds[k]["description"]))
+        desc = embeds[i]["description"].rsplit("\n\n", 1)[0]
+        cut = embeds[i].setdefault("_cut", 0) + 1
+        embeds[i]["_cut"] = cut
+        embeds[i]["description"] = desc.split("\n-# …")[0] + f"\n-# …{cut} more on Play Hub"
+    for x in embeds:
+        x.pop("_cut", None)
+    return {"content": content, "embeds": embeds, "allowed_mentions": {"parse": []}}
+
+
+def update_message(lq, payload):
+    """Edit the one list message in place. The first time, take over the old
+    top list message and delete the bot's other old list messages."""
     if DRY_RUN:
-        print(f"\n[DRY RUN LQ BOARD]\n{text}")
+        print(f"\n[DRY RUN LQ LIST]\n{payload['content']}")
+        for e in payload["embeds"]:
+            print(f"--- {e['title']}\n{e['description']}")
         return
-    mid = boards.get(title)
+    old = lq.pop("boards", None) or {}
+    if "message_id" not in lq and old:
+        first = boards_in_order()[0][0]
+        lq["message_id"] = old.get(first) or next(iter(old.values()))
+        for mid in old.values():
+            if mid == lq["message_id"]:
+                continue
+            try:
+                bot.discord("DELETE", f"{WEBHOOK}/messages/{mid}")
+            except urllib.error.HTTPError as err:
+                if err.code not in (403, 404):
+                    raise
+    mid = lq.get("message_id")
     if mid:
         try:
             bot.discord("PATCH", f"{WEBHOOK}/messages/{mid}", payload)
@@ -175,13 +230,13 @@ def update_board(lq, title, text):
         except urllib.error.HTTPError as err:
             if err.code not in (403, 404):
                 raise
-    boards[title] = bot.discord("POST", WEBHOOK + "?wait=true", payload)["id"]
+    lq["message_id"] = bot.discord("POST", WEBHOOK + "?wait=true", payload)["id"]
 
 
 def board_for(zone, mins):
-    for limit, title in zone["boards"]:
-        if mins <= limit:
-            return title
+    for b in zone["boards"]:
+        if mins <= b[0]:
+            return b[1]
     return None
 
 
@@ -233,7 +288,7 @@ def run(state):
              f"Template `{t}`\nExample: **{bot.display_name(f['store'])}**, {f['city']} · {f['url']}",
              ping=C.LQ_MENTION)
 
-    boards = {title: [] for z in C.LQ_ZONES for _, title in z["boards"]}
+    boards = {t: [] for t, _, _ in boards_in_order()}
     for eid, (e, zone, mins) in seen_now.items():
         f = bot.event_facts(e)
         title = board_for(zone, mins)
@@ -249,9 +304,7 @@ def run(state):
              f"{when} · {event_line(f, e, mins, title != zone['boards'][0][1])}",
              ping="everyone" if small else zone["ping"])
 
-    for z in C.LQ_ZONES:
-        for i, (_, title) in enumerate(z["boards"]):
-            update_board(lq, title, board_text(title, boards[title], show_drive=i > 0))
+    update_message(lq, board_message(boards))
 
     # LQ events we knew that weren't listed this time: cancelled, unflagged, or a hiccup.
     now = datetime.now(timezone.utc)

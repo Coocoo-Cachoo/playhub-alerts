@@ -82,8 +82,25 @@ def push_state():
     return False
 
 
+def wait_for_morning():
+    """A run that starts shortly before 7 AM (the 6 AM schedule, there so a
+    late GitHub start doesn't cost the first hour) waits for 7 AM instead of
+    ending. The wait counts toward the shift, so this shift ends a bit early
+    and the next run in line takes over."""
+    now = datetime.now(PT)
+    if minutes_between_checks(now) is not None:
+        return
+    seven = now.replace(hour=7, minute=0, second=0, microsecond=0)
+    wait = (seven - now).total_seconds()
+    if 0 < wait <= 2 * 3600:
+        print(f"{now:%-I:%M %p}: early start; waiting until 7:00 AM.")
+        sys.stdout.flush()
+        time.sleep(wait + 1)
+
+
 def main():
     started = time.monotonic()
+    wait_for_morning()
     saved_key = meaningful(bot.load_state())
     saved_at = time.monotonic()
     checks = 0

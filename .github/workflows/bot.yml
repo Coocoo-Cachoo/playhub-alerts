@@ -6,10 +6,12 @@ name: Play Hub alerts
 # The hourly schedule keeps one more run waiting in line, so the next shift
 # starts as soon as the current one ends. Runs that GitHub replaces in the
 # line show as "cancelled"; that's expected.
+# The schedule starts at 6 AM so a late GitHub start still has a run ready
+# by 7; a run that starts before 7 waits for 7 AM instead of ending.
 # Code changes take effect at the next shift (or cancel the running one).
 on:
   schedule:
-    - cron: "7 7-23 * * *"
+    - cron: "7 6-23 * * *"
       timezone: "America/Los_Angeles"
   workflow_dispatch: {}       # "Run workflow" button to start a shift now
 
@@ -26,15 +28,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       # Settings and memory live in a private repo (repository variable
       # PRIVATE_REPO, read/write token in the PRIVATE_REPO_TOKEN secret).
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           repository: ${{ vars.PRIVATE_REPO }}
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
           path: private
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install helpers

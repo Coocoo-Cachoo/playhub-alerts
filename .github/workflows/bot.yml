@@ -1,38 +1,17 @@
 name: Play Hub alerts
 
-# Times are Pacific (daylight saving handled automatically). Runs start a few
-# minutes past the quarter hour, where GitHub is less likely to delay or skip
-# them.
-#   12 AM - 7 AM        off
-#   7 AM - 11 AM        every 30 min   (Saturday: until 10:30)
-#   Sat 10:30 AM - 1:30 PM  every 10 min
-#   11 AM - 10 PM       every 15 min   (Saturday: from 1:30 PM)
-#   10 PM - 12 AM       every 30 min
+# Each run stays up for about 5.5 hours and checks on its own clock (see
+# loop.py): Play Hub every 5 min, every 2 min on Saturdays 10:30 AM - 1:30 PM
+# Pacific, store ticket sites at most every 5 min, off 12 AM - 7 AM.
+# The hourly schedule keeps one more run waiting in line, so the next shift
+# starts as soon as the current one ends. Runs that GitHub replaces in the
+# line show as "cancelled"; that's expected.
+# Code changes take effect at the next shift (or cancel the running one).
 on:
   schedule:
-    # Sunday-Friday
-    - cron: "3,33 7-10 * * 0-5"
+    - cron: "7 7-23 * * *"
       timezone: "America/Los_Angeles"
-    - cron: "3,18,33,48 11-21 * * 0-5"
-      timezone: "America/Los_Angeles"
-    # Saturday
-    - cron: "3,33 7-9 * * 6"
-      timezone: "America/Los_Angeles"
-    - cron: "3,33,43,53 10 * * 6"
-      timezone: "America/Los_Angeles"
-    - cron: "3,13,23,33,43,53 11-12 * * 6"
-      timezone: "America/Los_Angeles"
-    - cron: "3,13,23,33,48 13 * * 6"
-      timezone: "America/Los_Angeles"
-    - cron: "3,18,33,48 14-21 * * 6"
-      timezone: "America/Los_Angeles"
-    # Every day, late evening
-    - cron: "3,33 22-23 * * *"
-      timezone: "America/Los_Angeles"
-  workflow_dispatch: {}       # "Run workflow" button for a manual check
-  push:                       # also check right after the code changes
-    branches: [main]
-    paths: [bot.py, lq.py, .github/workflows/bot.yml]
+  workflow_dispatch: {}       # "Run workflow" button to start a shift now
 
 permissions:
   contents: read
@@ -45,7 +24,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
       # Settings and memory live in a private repo (repository variable
@@ -60,18 +39,21 @@ jobs:
           python-version: "3.12"
       - name: Install helpers
         run: pip install --quiet beautifulsoup4
-      - name: Check Play Hub
-        env:
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          LQ_WEBHOOK_URL: ${{ secrets.LQ_WEBHOOK_URL }}
-          BOT_PRIVATE_DIR: private
-        run: python bot.py
-      - name: Save memory to the private repo
-        if: always()
+      - name: Name the memory commits
         working-directory: private
         run: |
           git config user.name "playhub-alerts"
           git config user.email "playhub-alerts@users.noreply.github.com"
+      - name: Check Play Hub (one shift)
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          LQ_WEBHOOK_URL: ${{ secrets.LQ_WEBHOOK_URL }}
+          BOT_PRIVATE_DIR: private
+        run: python loop.py
+      - name: Save memory to the private repo
+        if: always()
+        working-directory: private
+        run: |
           git add data/setchamps_state.json
           git diff --cached --quiet || (git commit -q -m "bot state" && git pull -q --rebase && git push -q)
       - name: Keep the schedule from being paused

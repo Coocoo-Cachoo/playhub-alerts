@@ -9,6 +9,7 @@ as this one ends. Times are Pacific:
   Saturday 10:30 AM - 1:30 PM  Play Hub every 2 min
   any other time             Play Hub every 5 min
   store ticket websites      at most every 5 min (TICKET_EVERY_MIN)
+  Local Qualifiers           every LQ_CHECK_EVERY_MIN (5 min, not faster on Saturdays)
 
 Memory is pushed to the private repo as soon as something that matters
 changes (a post was made, an event was seen), and otherwise every 30 minutes.

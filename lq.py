@@ -225,17 +225,22 @@ def update_message(lq, payload):
                 if err.code not in (403, 404):
                     raise
     mid = lq.get("message_id")
+    key = bot.payload_key(payload)
+    if mid and lq.get("list_key") == key:
+        return  # nothing on the list changed; leave the message alone
     if mid:
         try:
             r = bot.discord("PATCH", f"{WEBHOOK}/messages/{mid}", payload)
             lq["last_edit"] = {"at": bot.now_iso(), "flags": r.get("flags"),
                                "embeds": len(r.get("embeds") or []),
                                "content_chars": len(r.get("content") or "")}
+            lq["list_key"] = key
             return
         except urllib.error.HTTPError as err:
             if err.code not in (403, 404):
                 raise
     lq["message_id"] = bot.discord("POST", WEBHOOK + "?wait=true", payload)["id"]
+    lq["list_key"] = key
 
 
 def board_for(zone, mins):

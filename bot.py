@@ -9,6 +9,7 @@ Test without posting:  DRY_RUN=1 python bot.py
 Settings live in bot_config.py and memory in data/setchamps_state.json, both
 in the private folder named by BOT_PRIVATE_DIR (see bot_config.example.py).
 """
+import hashlib
 import json
 import os
 import re
@@ -156,18 +157,38 @@ def webhook_channel():
         return None
 
 
+def payload_key(payload):
+    """Fingerprint of a list message, ignoring its "Updated <t:…:R>" stamp,
+    so the message is only edited when something on it actually changed."""
+    p = json.loads(json.dumps(payload))
+    p["content"] = re.sub(r"<t:\d+:R>", "", p.get("content", ""))
+    return hashlib.sha256(json.dumps(p, sort_keys=True).encode()).hexdigest()[:16]
+
+
+CHANNEL_CHECK_EVERY_S = 1800  # look for a moved webhook at most this often
+
+
 def edit_or_post_pinned(state, payload):
     payload = dict(payload, allowed_mentions={"parse": []})
     mid = state.get("pinned_message_id")
+    key = payload_key(payload)
+    same = bool(mid) and state.get("pinned_key") == key
+    if same and not DRY_RUN and time.time() - state.get("channel_checked_at", 0) < CHANNEL_CHECK_EVERY_S:
+        return  # nothing changed; leave the message alone
     channel = webhook_channel()
+    state["channel_checked_at"] = time.time()
     moved = bool(channel and state.get("pinned_channel_id") and channel != state["pinned_channel_id"])
     if moved:
         print("  webhook was moved to another channel; posting a fresh list there", file=sys.stderr)
+    if same and not moved and not DRY_RUN:
+        return
     if mid and not moved and not DRY_RUN:
         try:
             discord("PATCH", f"{WEBHOOK}/messages/{mid}", payload)
             if channel:
                 state["pinned_channel_id"] = channel
+            state["pinned_key"] = key
+            print("  list message updated")
             return
         except urllib.error.HTTPError as e:
             if e.code not in (403, 404):
@@ -177,6 +198,7 @@ def edit_or_post_pinned(state, payload):
     if not DRY_RUN:
         state["pinned_message_id"] = msg["id"]
         state["pinned_channel_id"] = str(msg.get("channel_id") or channel)
+        state["pinned_key"] = key
         post("📌 New **Upcoming Set Championships** list posted above. Pin it so it's easy to find.")
 
 
@@ -480,6 +502,20 @@ def gather_tickets(state, facts_list):
     return by_event, unmatched
 
 
+# When the bot runs in a loop (loop.py), store websites are read at most this
+# often; Play Hub is checked every time. 0 = read them on every check.
+TICKET_EVERY_MIN = float(os.environ.get("TICKET_EVERY_MIN") or 0)
+_TICKETS = {"at": 0.0, "data": None}
+
+
+def tickets_for_check(state, facts_list):
+    if _TICKETS["data"] is not None and time.time() - _TICKETS["at"] < TICKET_EVERY_MIN * 60:
+        return _TICKETS["data"]
+    data = gather_tickets(state, facts_list)
+    _TICKETS.update(at=time.time(), data=data)
+    return data
+
+
 # ---------------------------------------------------------------- formatting
 def fmt_time(dt, tz):
     return dt.astimezone(tz).strftime("%-I:%M%p %Z")
@@ -651,7 +687,7 @@ def _main():
     raw = upcoming_set_champs()
     facts_list = [event_facts(e) for e in raw]
     print(f"  {len(facts_list)} upcoming Set Championships within {C.RADIUS_MILES} miles")
-    tickets, unmatched = gather_tickets(state, facts_list)
+    tickets, unmatched = tickets_for_check(state, facts_list)
     print(f"  {len(tickets)} matched ticket listing(s), {len(unmatched)} unmatched")
 
     # Ticket log: when each listing first appeared and when it sold out.

@@ -1,6 +1,6 @@
 """Local Qualifier watcher.
 
-About once an hour, reads Play Hub around each home area in
+Every LQ_CHECK_EVERY_MIN minutes, reads Play Hub around each home area in
 bot_config.LQ_ZONES, finds Set Champs carrying a Local Qualifier template, and
 posts to the LQ channel's webhook (LQ_WEBHOOK_URL):
 
@@ -256,7 +256,9 @@ def due(lq):
     if FORCE or not last:
         return True
     gap = datetime.now(timezone.utc) - datetime.fromisoformat(last)
-    return gap >= timedelta(minutes=C.LQ_CHECK_EVERY_MIN)
+    # A minute of slack, so a check that started a few seconds "early" on the
+    # loop's clock doesn't wait a whole extra interval.
+    return gap >= timedelta(minutes=C.LQ_CHECK_EVERY_MIN) - timedelta(minutes=1)
 
 
 def run(state):
@@ -267,6 +269,7 @@ def run(state):
     if not due(lq):
         return
     print("Checking Local Qualifiers…")
+    started = bot.now_iso()  # measure the interval start to start
     known = set(C.LQ_TEMPLATES) | set(C.REGULAR_TEMPLATES) | set(lq["templates_seen"])
     seen_now, new_templates = {}, {}
 
@@ -335,7 +338,7 @@ def run(state):
             del lq["events"][eid]
 
     bot.remember_alerts(lq.setdefault("alerts", []), SENT)
-    lq["last_check"] = bot.now_iso()
+    lq["last_check"] = started
 
 
 if __name__ == "__main__":

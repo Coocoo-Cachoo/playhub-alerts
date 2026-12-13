@@ -762,7 +762,7 @@ def _main():
     state["runs"] = (state.get("runs", []) + [now_iso()])[-12:]
     save_state(state)
 
-    # Local Qualifier watch (its own channel; runs about once an hour).
+    # Local Qualifier watch (its own channel; every LQ_CHECK_EVERY_MIN minutes).
     if getattr(C, "LQ_ZONES", None) and os.environ.get("LQ_WEBHOOK_URL"):
         sys.modules.setdefault("bot", sys.modules[__name__])
         import lq

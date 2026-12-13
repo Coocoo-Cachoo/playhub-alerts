@@ -76,4 +76,4 @@ LQ_ZONES = [
     #  "boards": [(60, "Local", 0xF0B232), (240, "Drivable", 0x00A8FC)]},
 ]
 
-LQ_CHECK_EVERY_MIN = 55
+LQ_CHECK_EVERY_MIN = 5

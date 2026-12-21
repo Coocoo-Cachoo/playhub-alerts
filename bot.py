@@ -327,8 +327,15 @@ def http_get(url, accept="text/html"):
 
 
 def is_sc_ticket(title):
-    t = (title or "").lower()
-    return "lorcana" in t and any(w in t for w in C.TICKET_WORDS)
+    """A Lorcana Set Championship ticket: the title says "set champ(ionship)"
+    and names either Lorcana or a Lorcana set. Stores don't always write
+    "Lorcana" (The People's Card Shop's Jan 16 ticket is just "Hyperia City
+    Set Championship"), so a set name from bot_config.SETS counts too.
+    Spaces are ignored, so "SetChamp" and "Set-Championship" also match."""
+    t = norm(title).replace(" ", "")
+    if not any(norm(w).replace(" ", "") in t for w in C.TICKET_WORDS):
+        return False
+    return "lorcana" in t or any(norm(st).replace(" ", "") in t for st in C.SETS)
 
 
 def read_shopify(src):

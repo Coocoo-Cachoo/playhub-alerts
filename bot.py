@@ -135,15 +135,67 @@ def cleanup_alerts(lst, webhook):
         lst.remove(a)
 
 
-def signup_alert(f, block, buy, new_event):
-    """The urgent @everyone post when sign-ups open."""
-    title = f"🚨 LIMITED SEATS - {C.MAX_PLAYERS_FOR_EVERYONE} PLAYERS OR LESS 🚨"
-    desc = (f"### {buy}\n\n" if buy else "") + block + \
-        "\n\n-# ⚡ Spots go fast. Grab yours now!"
-    embed = {"title": title, "description": desc[:4000], "color": C.ALERT_COLOR}
+def when_line(start, tz=None):
+    """'Saturday, January 16 · 12:00 PM PT' (+ the store's own time if it differs)."""
+    def one(z):
+        t = start.astimezone(z)
+        zone = re.sub(r"^([A-Z])[SD]T$", r"\1T", t.strftime("%Z"))  # PST/PDT -> PT
+        return f"{t.strftime('%-I:%M %p')} {zone}"
+    home = start.astimezone(HOME)
+    line = f"{home.strftime('%A, %B')} {home.day} · {one(HOME)}"
+    if tz and start.astimezone(tz).utcoffset() != home.utcoffset():
+        line += f" ({one(tz)} local)"
+    return line
+
+
+def alert_post(store, city_line, event_name, when, seats, price, buy_url, playhub_url, note,
+               lq=False, playhub_open=False):
+    """The urgent @everyone post when seats can be picked up. One fact per line,
+    the sign-up link first, so it reads at a glance on a phone."""
+    links = []
+    if buy_url:
+        links.append(f"[**Buy ticket**]({buy_url})")
+    if playhub_url and (playhub_open or not buy_url):
+        links.append(f"[Register on Play Hub]({playhub_url})")
+    lines = [f"## 👉 {' · '.join(links)}" if links else "",
+             f"📅 **{when}**" if when else "📅 Date not listed yet",
+             f"📍 {store}" + (f" · {city_line}" if city_line else ""),
+             f"🏆 {event_name}" + (" · 🏅 LQ" if lq else ""),
+             f"👥 {seats}" if seats else "",
+             f"💵 {price} entry" if price else "",
+             f"🔗 [Play Hub listing]({playhub_url})" if playhub_url and buy_url and not playhub_open else "",
+             f"-# {note}" if note else "",
+             "-# ⚡ Spots go fast."]
+    embed = {"title": f"🚨 SET CHAMP SIGN-UPS OPEN · {C.MAX_PLAYERS_FOR_EVERYONE} PLAYERS OR LESS",
+             "description": "\n".join(x for x in lines if x)[:4000], "color": C.ALERT_COLOR}
     if C.SIGNUP_GIF:
         embed["image"] = {"url": C.SIGNUP_GIF}
-    post(f"@everyone\n# 🚨🚨 SIGN UP NOW 🚨🚨", everyone=True, embeds=[embed])
+    short = f"{store} · {when.split(' · ')[0]}" if when else store
+    post(f"@everyone\n# 🚨 SIGN UP NOW: {short}", everyone=True, embeds=[embed])
+
+
+def seats_text(cap, left=None, registered=None):
+    if left is not None and cap:
+        return f"{left} of {cap} seats left"
+    if left is not None:
+        return f"{left} seats left"
+    if registered and cap:
+        return f"{registered}/{cap} signed up"
+    return f"{cap} players max" if cap else ""
+
+
+def signup_alert(f, ticket):
+    """@everyone for a Play Hub event whose seats can be picked up now."""
+    city = ""
+    if f["city"] and norm(f["city"]) not in [norm(c) for c in C.LOCAL_CITIES]:
+        city = f"**{f['city']}, {STATE_NAMES.get(f['state'], f['state'])}**"
+    buy = ticket["url"] if ticket and ticket["available"] else None
+    alert_post(display_name(f["store"]), city, f"{f['set']} Set Championship",
+               when_line(f["start"], f["tz"]),
+               seats_text(f["cap"], (ticket or {}).get("left") if buy else None,
+                          None if buy else f["registered"]),
+               (ticket or {}).get("price"), buy, f["url"], note_for(f["store"]), f.get("lq"),
+               playhub_open=f["rph_open"] and not f["full"])
 
 
 def webhook_channel():
@@ -349,6 +401,7 @@ def read_shopify(src):
             "url": f"{root}/products/{p['handle']}",
             "available": any(v.get("available") for v in p.get("variants", [])),
             "text": p.get("body_html") or "",
+            "price": _price(None, "$" + str((p.get("variants") or [{}])[0].get("price") or "")),
         })
     return out
 
@@ -367,13 +420,37 @@ def read_bigcommerce(src):
             "url": a.get("href"),
             "available": "out of stock" not in card.get_text(" ").lower(),
         })
-    for t in out:  # the category page has no description; the product page says "16 players max"
-        if is_sc_ticket(t["title"]):
-            try:
-                t["text"] = BeautifulSoup(http_get(t["url"]), "html.parser").get_text(" ")
-            except Exception:  # noqa: BLE001  (seat count is a bonus; the listing still counts)
-                pass
+    for t in out:  # the product page has the seat cap, stock, price and the add-to-cart button
+        if not is_sc_ticket(t["title"]):
+            continue
+        try:
+            psoup = BeautifulSoup(http_get(t["url"]), "html.parser")
+        except Exception:  # noqa: BLE001  (can't confirm checkout, so no ping this check)
+            t["available"] = False
+            continue
+        t["text"] = psoup.get_text(" ")
+        view = psoup.select_one(".productView") or psoup  # not the related-products strip
+        text = view.get_text(" ")
+        cart = view.select_one("#form-action-addToCart, [data-button-type='add-cart'], "
+                               "input[value*='Add to Cart' i]")
+        left = re.search(r"current\s+stock:?\s*(\d+)", text, re.I)
+        t["left"] = int(left.group(1)) if left else None
+        t["price"] = _price(view.select_one("[data-product-price-without-tax], .price--withoutTax"),
+                            text)
+        t["available"] = bool(
+            t["available"] and cart is not None and not cart.has_attr("disabled")
+            and not re.search(r"\bout of stock\b|\bsold out\b", text, re.I)
+            and (t["left"] is None or t["left"] > 0))
     return out
+
+
+def _price(el, text=""):
+    """'$25.00' from a price element, else the first price in the text."""
+    m = re.search(r"\$\s?(\d{1,4}(?:\.\d{2})?)", el.get_text(" ") if el else text)
+    if not m:
+        return None
+    v = float(m.group(1))
+    return f"${v:.0f}" if v == int(v) else f"${v:.2f}"
 
 
 def read_rendered(src):
@@ -395,11 +472,15 @@ def read_rendered(src):
         out, seen = [], set()
         # Show the next month too, if there's a "next" button.
         for _ in range(2):
-            for line in page.inner_text("body").splitlines():
-                line = line.strip()
-                if line and line not in seen and is_sc_ticket(line):
+            lines = [x.strip() for x in page.inner_text("body").splitlines() if x.strip()]
+            for i, line in enumerate(lines):
+                if line not in seen and is_sc_ticket(line):
                     seen.add(line)
-                    out.append({"title": line, "url": src["url"], "available": True})
+                    near = " ".join(lines[i:i + 8]).lower()  # the event's own card
+                    sold = re.search(r"sold out|\bfull\b|waitlist|waiting list|closed", near)
+                    buy = re.search(r"\b(register|buy|book|get tickets?|sign up|add to cart|checkout)\b", near)
+                    out.append({"title": line, "url": src["url"], "available": bool(buy and not sold),
+                                "text": near})
             nxt = page.locator("button[aria-label*='next' i], button:has-text('Next')")
             if nxt.count() == 0:
                 break
@@ -823,7 +904,7 @@ def _main():
 
         block = event_block(f, ticket, with_note=True)
         if is_open and can_ping and not ev["everyone"]:
-            signup_alert(f, block, buy_line(f, ticket), new_event=not ev["posted"])
+            signup_alert(f, ticket)
             ev.update(posted=True, everyone=True, ticket=bool(ticket))
         elif not ev["posted"]:
             why = ""
@@ -866,11 +947,14 @@ def _main():
             continue
         if ping:
             state.setdefault("ticket_pinged", {})[t["url"]] = now_iso()
-            post("@everyone\n# 🚨🚨 SIGN UP NOW 🚨🚨", everyone=True, embeds=[{
-                "title": "🚨 SET CHAMP TICKETS JUST DROPPED 🚨",
-                "description": f"### {buy}\n\n{block}\n\n-# ⚡ Spots go fast. Grab yours now!",
-                "color": C.ALERT_COLOR,
-                **({"image": {"url": C.SIGNUP_GIF}} if C.SIGNUP_GIF else {})}])
+            when = None
+            if t.get("date"):
+                m, d = t["date"]
+                today = datetime.now(HOME).date()
+                year = today.year + (1 if (m, d) < (today.month, today.day) else 0)
+                when = datetime(year, m, d).strftime("%A, %B ") + str(d)
+            alert_post(display_name(t["store"]), "", t["title"], when,
+                       seats_text(cap, t.get("left")), t.get("price"), t["url"], None, note)
         else:
             post(f"🎟️ **Set Championship tickets found**\n\n{block}\n\n{buy}")
 

@@ -30,9 +30,10 @@ TIME_NOTE = "Times are local time"
 STORE_NOTES = {}
 
 # Store websites to watch for Set Championship tickets. Each entry:
-#   {"name": ..., "kind": "shopify" | "bigcommerce" | "bookwhen" | "rendered",
+#   {"name": ..., "kind": "shopify" | "bigcommerce" | "bookwhen" | "rendered" | "squarespace",
 #    "url": ..., "page": ..., "stores": [Play Hub store names],
-#    "host_hint": {store: [words]}, "accounts": {...}, "pages": {...}}
+#    "host_hint": {store: [words]}, "accounts": {...}, "pages": {...},
+#    "urls": [events page, shop page]}   (squarespace: pages to look for Set Champs on)
 TICKET_SOURCES = []
 
 # Stores whose Set Champs are always small enough for @everyone, even when a
@@ -42,7 +43,7 @@ ALWAYS_SMALL = []
 # Warn once a ticket website can't be read this many checks in a row.
 SOURCE_FAIL_WARN_AFTER = 12
 
-# A ticket counts if its title mentions Lorcana and one of these.
+# A ticket counts if its title has one of these and names Lorcana or a set in SETS.
 TICKET_WORDS = ["set champ", "set championship"]
 
 # Alert posts are deleted after this many hours (0 keeps them). Lists stay.

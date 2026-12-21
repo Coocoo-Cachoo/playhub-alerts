@@ -431,8 +431,87 @@ def read_bookwhen(src):
     return out
 
 
-READERS = {"bookwhen": read_bookwhen, "shopify": read_shopify, "bigcommerce": read_bigcommerce, "rendered": read_rendered}
+BUY_WORDS = ("add to cart", "purchase", "buy now", "buy ticket", "register", "sign up")
 
+
+def _page_facts(url):
+    """(soup, page text, date of the event or None) for a Squarespace page."""
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(http_get(url), "html.parser")
+    main = soup.select_one("main") or soup
+    when = None
+    for t in main.select("time[datetime]"):
+        m = re.match(r"(\d{4})-(\d{2})-(\d{2})", t.get("datetime", ""))
+        if m:
+            when = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
+            break
+    return soup, main.get_text(" "), when
+
+
+def _can_buy(soup):
+    """A buy or register button is on the page and nothing says sold out."""
+    main = soup.select_one("main") or soup
+    if re.search(r"\bsold\s*out\b", main.get_text(" "), re.I):
+        return False
+    for el in main.select("button, a, input[type=submit]"):
+        label = (el.get_text(" ") or el.get("value") or "").strip().lower()
+        cls = " ".join(el.get("class") or []).lower()
+        if "add-to-cart" in cls or any(label.startswith(w) for w in BUY_WORDS):
+            return True
+    return False
+
+
+def read_squarespace(src):
+    """Squarespace stores that sell event entries from their own site.
+    Reads the listing pages in src["urls"] (an events page, a shop page),
+    opens each upcoming Set Champ on them, and follows a product link from
+    the event page if the entry is sold as a product. A ticket counts as
+    open only when the page has a buy/register button and isn't sold out."""
+    from bs4 import BeautifulSoup
+    root = re.match(r"https?://[^/]+", src["urls"][0]).group(0)
+    found = {}
+    for list_url in src["urls"]:
+        soup = BeautifulSoup(http_get(list_url), "html.parser")
+        for a in soup.select("a[href]"):
+            href = urllib.parse.urljoin(root + "/", a["href"].split("?")[0])
+            if not href.startswith(root) or href.rstrip("/") == list_url.rstrip("/"):
+                continue
+            text = a.get_text(" ", strip=True)
+            if not is_sc_ticket(text):  # "View Event" links: take the title from their card
+                box = a.find_parent(["article", "li"])
+                heads = box.select("h1, h2, h3") if box else []
+                text = heads[0].get_text(" ", strip=True) if len(heads) == 1 else ""
+            if is_sc_ticket(text):
+                found.setdefault(href, text)
+    out, today = [], datetime.now(HOME).date()
+    for url, title in found.items():
+        soup, text, when = _page_facts(url)
+        if when and when < today:
+            continue  # past event still linked from the site
+        buy_url, can_buy = url, _can_buy(soup)
+        if not can_buy:  # entry sold as a separate product: follow its link
+            for a in (soup.select_one("main") or soup).select("a[href*='/p/'], a[href*='/shop']"):
+                prod = urllib.parse.urljoin(root + "/", a["href"])
+                if not prod.startswith(root):
+                    continue
+                psoup, ptext, _ = _page_facts(prod)
+                buy_url, can_buy, text = prod, _can_buy(psoup), text + " " + ptext
+                break
+        h1 = soup.select_one("main h1")
+        out.append({
+            "title": h1.get_text(" ", strip=True) if h1 else title,
+            "url": buy_url,
+            "available": can_buy,
+            "text": text,
+            "date": (when.month, when.day) if when else None,
+        })
+    return out
+
+
+READERS = {"bookwhen": read_bookwhen, "shopify": read_shopify, "bigcommerce": read_bigcommerce,
+           "rendered": read_rendered, "squarespace": read_squarespace}
+
+MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 MONTHS = {m: i for i, m in enumerate(
     ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
 
@@ -778,6 +857,8 @@ def _main():
         note = note_for(t["store"])
         buy = f"👉 **Get in:** [Buy ticket]({t['url']})"
         seats = f" · 👥 {cap} players" if cap else ""
+        if t.get("date"):
+            seats = f" · 📅 {MONTH_NAMES[t['date'][0] - 1]} {t['date'][1]}" + seats
         block = f"**{display_name(t['store'])}**{seats}\n{t['title']}" + (f"\n-# {note}" if note else "")
         if not small:
             post(f"🎟️ **Set Championship tickets found**\n\n{block}\n\n{buy}\n"

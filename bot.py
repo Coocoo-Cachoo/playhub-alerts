@@ -348,6 +348,7 @@ def read_shopify(src):
             "title": p["title"],
             "url": f"{root}/products/{p['handle']}",
             "available": any(v.get("available") for v in p.get("variants", [])),
+            "text": p.get("body_html") or "",
         })
     return out
 
@@ -366,6 +367,12 @@ def read_bigcommerce(src):
             "url": a.get("href"),
             "available": "out of stock" not in card.get_text(" ").lower(),
         })
+    for t in out:  # the category page has no description; the product page says "16 players max"
+        if is_sc_ticket(t["title"]):
+            try:
+                t["text"] = BeautifulSoup(http_get(t["url"]), "html.parser").get_text(" ")
+            except Exception:  # noqa: BLE001  (seat count is a bonus; the listing still counts)
+                pass
     return out
 
 
@@ -418,6 +425,7 @@ def read_bookwhen(src):
                 "url": f"https://bookwhen.com/{account}/e/{ev}",
                 "available": not re.search(r"\bfull\b|sold out|waiting list|waitlist", text),
                 "store": store,
+                "text": row.get_text(" "),
                 "date": (int(m.group(1)[4:6]), int(m.group(1)[6:8])) if m else None,
             })
     return out
@@ -459,23 +467,32 @@ def match_ticket(ticket, store_prefix, facts_list):
     return candidates[0] if len(candidates) == 1 and not dates else None
 
 
+CAP_PATTERNS = [
+    r"\b(\d{1,3})\s*(?:players?|seats?|spots?|participants?)\b(?!\s*(?:left|remaining|available|open))",
+    r"\b(?:max(?:imum)?|cap(?:acity)?|limit(?:ed)?(?:\s+to)?)\D{0,12}(\d{1,3})\b",
+]
+
+
+def ticket_cap(ticket):
+    """Seat count written in a ticket's title or description ("16 players max")."""
+    text = re.sub(r"<[^>]+>", " ", f"{ticket.get('title', '')} {ticket.get('text', '')}")
+    for pat in CAP_PATTERNS:
+        for m in re.finditer(pat, text, re.I):
+            n = int(m.group(1))
+            if 4 <= n <= 256:
+                return n
+    return None
+
+
 def small_enough(f):
     return bool(f["cap"]) and f["cap"] <= C.MAX_PLAYERS_FOR_EVERYONE
 
 
 def source_needed(src, state, facts_list):
-    """Only read a ticket site while it can still tell us something:
-    a small event at that store hasn't had its @everyone yet, or its tickets
-    were found but haven't sold out (so the sell-out time gets logged)."""
-    if any(starts(s, C.ALWAYS_SMALL) for s in src["stores"]):
-        return True  # cheap check; these tickets can appear before Play Hub
-    for f in facts_list:
-        if not small_enough(f) or not starts(f["store"], src["stores"]):
-            continue
-        ev = state["events"].get(f["id"], {})
-        if not ev.get("everyone") or (ev.get("ticket") and not ev.get("sold_out")):
-            return True
-    return False
+    """Every store ticket site is read on every ticket check (at most every
+    TICKET_EVERY_MIN minutes), because a store can put tickets up before its
+    event is on Play Hub, and those get the same @everyone (Dec 21 rule)."""
+    return True
 
 
 def gather_tickets(state, facts_list):
@@ -500,8 +517,11 @@ def gather_tickets(state, facts_list):
             store = t.get("store") or ticket_store(src, t["title"])
             t["store"] = store
             t["source"] = src["name"]
+            t["cap"] = ticket_cap(t)
             f = match_ticket(t, store, facts_list)
             if f:
+                if not f["cap"] and t["cap"]:
+                    f["cap"] = t["cap"]  # Play Hub left the cap blank; the store page has it
                 if small_enough(f):  # ticket tracking only for small events
                     by_event.setdefault(f["id"], t)
             else:
@@ -710,8 +730,13 @@ def _main():
         if ticket and not ticket["available"]:
             ev["sold_out"] = True
         ticket_open = bool(ticket and ticket["available"])
-        is_open = (f["rph_open"] and not f["full"]) or ticket_open
+        if ticket and not ticket["available"]:
+            is_open = False  # the store's own tickets are gone: no seats to pick up
+        else:
+            is_open = (f["rph_open"] and not f["full"]) or ticket_open
         can_ping = small_enough(f) and not starts(f["store"], C.NEVER_EVERYONE)
+        if ticket and ticket["url"] in state.setdefault("ticket_pinged", {}):
+            ev.update(posted=True, everyone=True, ticket=True)  # its @everyone went out from the store ticket
 
         if first_run:  # remember what's already out there; don't spam
             ev.update(posted=True, everyone=is_open and can_ping, ticket=bool(ticket))
@@ -723,7 +748,9 @@ def _main():
             ev.update(posted=True, everyone=True, ticket=bool(ticket))
         elif not ev["posted"]:
             why = ""
-            if not is_open:
+            if ticket and not ticket["available"]:
+                why = "\n-# Tickets are sold out."
+            elif not is_open:
                 why = "\n-# Registration isn't open yet. You'll get a ping when it opens." if can_ping \
                     else "\n-# Registration isn't open yet."
             post(f"🆕 **New Set Championship posted**\n\n{block}{why}")
@@ -736,17 +763,28 @@ def _main():
     for t in unmatched:
         seen = state["unmatched_tickets"]
         if t["url"] in seen or not t["available"]:
-            continue
-        if not starts(t["store"], C.ALWAYS_SMALL):
-            continue  # cap unknown until it shows up on Play Hub; wait for it
+            continue  # only tickets with seats left to pick up
+        cap = t.get("cap")
+        small = starts(t["store"], C.ALWAYS_SMALL) or (bool(cap) and cap <= C.MAX_PLAYERS_FOR_EVERYONE)
+        if cap and not small:
+            seen[t["url"]] = now_iso()
+            continue  # over 16: Play Hub will post it quietly
         seen[t["url"]] = now_iso()
         if first_run:
+            if small:
+                state.setdefault("ticket_pinged", {})[t["url"]] = now_iso()
             continue
-        ping = not starts(t["store"], C.NEVER_EVERYONE)
+        ping = small and not starts(t["store"], C.NEVER_EVERYONE)
         note = note_for(t["store"])
         buy = f"👉 **Get in:** [Buy ticket]({t['url']})"
-        block = f"**{display_name(t['store'])}**\n{t['title']}" + (f"\n-# {note}" if note else "")
+        seats = f" · 👥 {cap} players" if cap else ""
+        block = f"**{display_name(t['store'])}**{seats}\n{t['title']}" + (f"\n-# {note}" if note else "")
+        if not small:
+            post(f"🎟️ **Set Championship tickets found**\n\n{block}\n\n{buy}\n"
+                 f"-# Seat count isn't listed yet. You'll get a ping if it's {C.MAX_PLAYERS_FOR_EVERYONE} or fewer.")
+            continue
         if ping:
+            state.setdefault("ticket_pinged", {})[t["url"]] = now_iso()
             post("@everyone\n# 🚨🚨 SIGN UP NOW 🚨🚨", everyone=True, embeds=[{
                 "title": "🚨 SET CHAMP TICKETS JUST DROPPED 🚨",
                 "description": f"### {buy}\n\n{block}\n\n-# ⚡ Spots go fast. Grab yours now!",

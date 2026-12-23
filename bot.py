@@ -491,19 +491,27 @@ def read_rendered(src):
 
 
 def read_bookwhen(src):
-    """Bookwhen booking pages. One page per location account."""
+    """Bookwhen booking pages. One page per location account.
+    A page only lists the next several events, so the Lorcana-only view is
+    read too; it reaches Set Champs that are weeks out. Links open the event
+    itself, with its "Add to basket" button."""
     from bs4 import BeautifulSoup
     out = []
     for account, store in src["accounts"].items():
-        soup = BeautifulSoup(http_get(f"https://bookwhen.com/{account}"), "html.parser")
-        for row in soup.select("tr[data-hook=agenda_list_item]"):
+        page = f"https://bookwhen.com/{account}"
+        rows = {}
+        for url in (f"{page}?tags=Lorcana", page):
+            soup = BeautifulSoup(http_get(url), "html.parser")
+            for row in soup.select("tr[data-hook=agenda_list_item]"):
+                if row.get("data-event"):
+                    rows.setdefault(row["data-event"], (row, url))
+        for ev, (row, url) in rows.items():
             title = row.select_one(".summary").get_text(" ", strip=True) if row.select_one(".summary") else ""
-            ev = row.get("data-event") or ""
             m = re.search(r"-(\d{8})\d{6}$", ev)
             text = row.get_text(" ").lower()
             out.append({
                 "title": title,
-                "url": f"https://bookwhen.com/{account}/e/{ev}",
+                "url": f"{url}#focus={ev}",
                 "available": not re.search(r"\bfull\b|sold out|waiting list|waitlist", text),
                 "store": store,
                 "text": row.get_text(" "),
@@ -655,6 +663,11 @@ def source_needed(src, state, facts_list):
     return True
 
 
+# {event_id: ticket link} for every matched event, including ones too big for
+# an @everyone. Only used for links on posts and the list, never for pings.
+TICKET_LINKS = {}
+
+
 def gather_tickets(state, facts_list):
     """Returns {event_id: ticket} and a list of tickets with no matching event."""
     by_event, unmatched = {}, []
@@ -680,6 +693,7 @@ def gather_tickets(state, facts_list):
             t["cap"] = ticket_cap(t)
             f = match_ticket(t, store, facts_list)
             if f:
+                TICKET_LINKS[f["id"]] = t["url"]
                 if not f["cap"] and t["cap"]:
                     f["cap"] = t["cap"]  # Play Hub left the cap blank; the store page has it
                 if small_enough(f):  # ticket tracking only for small events
@@ -761,13 +775,18 @@ def store_ticket_page(store):
     return None
 
 
+def ticket_page(f):
+    """This event's own ticket link if we have it, else the store's ticket page."""
+    return TICKET_LINKS.get(f["id"]) or store_ticket_page(f["store"])
+
+
 def buy_line(f, ticket):
     """What to click to get in, for @everyone posts."""
     links = []
     if ticket and ticket["available"]:
         links.append(f"[Buy ticket]({ticket['url']})")
-    elif store_ticket_page(f["store"]):
-        links.append(f"[Ticket page]({store_ticket_page(f['store'])})")
+    elif ticket_page(f):
+        links.append(f"[Ticket page]({ticket_page(f)})")
     if f["rph_open"] and not f["full"]:
         links.append(f"[Register on Play Hub]({f['url']})")
     return "👉 **Get in:** " + " · ".join(links) if links else ""
@@ -780,6 +799,7 @@ def event_block(f, ticket=None, with_note=True):
         f"🕑 {time_line(f)} · {players} · {status_badge(f, ticket)}" + (" · 🏅 LQ" if f.get("lq") else ""),
         f"🔗 [Play Hub]({f['url']})" + (
             f" · 🎟️ [Tickets]({ticket['url']})" if ticket
+            else f" · 🎟️ [Tickets]({TICKET_LINKS[f['id']]})" if f["id"] in TICKET_LINKS
             else f" · 🎟️ [Ticket page]({store_ticket_page(f['store'])})" if store_ticket_page(f["store"])
             else ""),
     ]

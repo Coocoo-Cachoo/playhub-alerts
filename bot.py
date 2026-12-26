@@ -9,6 +9,7 @@ Test without posting:  DRY_RUN=1 python bot.py
 Settings live in bot_config.py and memory in data/setchamps_state.json, both
 in the private folder named by BOT_PRIVATE_DIR (see bot_config.example.py).
 """
+import gzip
 import hashlib
 import json
 import os
@@ -112,6 +113,16 @@ def post(content, everyone=False, embeds=None):
     return msg
 
 
+def owner_post(content):
+    """A post that tags only the bot's owner (heads-ups and failures)."""
+    who = getattr(C, "OWNER_MENTION", "") or getattr(C, "LQ_MENTION", "")
+    payload = {"content": f"{who} {content}".strip()[:2000], "flags": 4,
+               "allowed_mentions": {"users": re.findall(r"^<@!?(\d+)>", who)}}
+    msg = discord("POST", WEBHOOK + "?wait=true", payload)
+    if not DRY_RUN and msg.get("id"):
+        SENT.append(msg["id"])
+
+
 def remember_alerts(lst, ids):
     lst.extend({"id": i, "at": now_iso()} for i in ids)
     ids.clear()
@@ -149,12 +160,14 @@ def when_line(start, tz=None):
 
 
 def alert_post(store, city_line, event_name, when, seats, price, buy_url, playhub_url, note,
-               lq=False, playhub_open=False):
+               lq=False, playhub_open=False, restock=False, cart_url=None):
     """The urgent @everyone post when seats can be picked up. One fact per line,
     the sign-up link first, so it reads at a glance on a phone."""
     links = []
     if buy_url:
         links.append(f"[**Buy ticket**]({buy_url})")
+    if cart_url:
+        links.append(f"[Straight to checkout]({cart_url})")
     if playhub_url and (playhub_open or not buy_url):
         links.append(f"[Register on Play Hub]({playhub_url})")
     lines = [f"## 👉 {' · '.join(links)}" if links else "",
@@ -166,12 +179,14 @@ def alert_post(store, city_line, event_name, when, seats, price, buy_url, playhu
              f"🔗 [Play Hub listing]({playhub_url})" if playhub_url and buy_url and not playhub_open else "",
              f"-# {note}" if note else "",
              "-# ⚡ Spots go fast."]
-    embed = {"title": f"🚨 SET CHAMP SIGN-UPS OPEN · {C.MAX_PLAYERS_FOR_EVERYONE} PLAYERS OR LESS",
+    head = "♻️ SET CHAMP SEATS BACK OPEN" if restock else "🚨 SET CHAMP SIGN-UPS OPEN"
+    embed = {"title": f"{head} · {C.MAX_PLAYERS_FOR_EVERYONE} PLAYERS OR LESS",
              "description": "\n".join(x for x in lines if x)[:4000], "color": C.ALERT_COLOR}
     if C.SIGNUP_GIF:
         embed["image"] = {"url": C.SIGNUP_GIF}
     short = f"{store} · {when.split(' · ')[0]}" if when else store
-    post(f"@everyone\n# 🚨 SIGN UP NOW: {short}", everyone=True, embeds=[embed])
+    lead = "♻️ SEATS ARE BACK" if restock else "🚨 SIGN UP NOW"
+    post(f"@everyone\n# {lead}: {short}", everyone=True, embeds=[embed])
 
 
 def seats_text(cap, left=None, registered=None):
@@ -184,7 +199,7 @@ def seats_text(cap, left=None, registered=None):
     return f"{cap} players max" if cap else ""
 
 
-def signup_alert(f, ticket):
+def signup_alert(f, ticket, restock=False):
     """@everyone for a Play Hub event whose seats can be picked up now."""
     city = ""
     if f["city"] and norm(f["city"]) not in [norm(c) for c in C.LOCAL_CITIES]:
@@ -195,7 +210,8 @@ def signup_alert(f, ticket):
                seats_text(f["cap"], (ticket or {}).get("left") if buy else None,
                           None if buy else f["registered"]),
                (ticket or {}).get("price"), buy, f["url"], note_for(f["store"]), f.get("lq"),
-               playhub_open=f["rph_open"] and not f["full"])
+               playhub_open=f["rph_open"] and not f["full"], restock=restock,
+               cart_url=ticket.get("cart") if buy else None)
 
 
 def webhook_channel():
@@ -373,9 +389,13 @@ def event_facts(e):
 
 # ---------------------------------------------------------------- ticket sites
 def http_get(url, accept="text/html"):
-    req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA, "Accept": accept})
+    req = urllib.request.Request(url, headers={
+        "User-Agent": BROWSER_UA, "Accept": accept, "Accept-Encoding": "gzip"})
     with urllib.request.urlopen(req, timeout=30) as r:
-        return r.read().decode("utf-8", "replace")
+        body = r.read()
+    if body[:2] == b"\x1f\x8b":
+        body = gzip.decompress(body)
+    return body.decode("utf-8", "replace")
 
 
 def is_sc_ticket(title):
@@ -390,20 +410,89 @@ def is_sc_ticket(title):
     return "lorcana" in t or any(norm(st).replace(" ", "") in t for st in C.SETS)
 
 
+def _shopify_item(root, p):
+    variants = p.get("variants") or [{}]
+    open_v = next((v for v in variants if v.get("available")), None)
+    price = str((open_v or variants[0]).get("price") or "")
+    return {
+        "title": p["title"],
+        "url": f"{root}/products/{p['handle']}",
+        "available": bool(open_v),
+        "text": p.get("body_html") or p.get("description") or "",
+        "vendor": p.get("vendor") or "",
+        "price": _price(None, "$" + price),
+        "cart": f"{root}/cart/{open_v['id']}:1" if open_v and open_v.get("id") else None,
+    }
+
+
 def read_shopify(src):
+    """A Shopify collection. "newest" in the source also reads the whole shop's
+    newest products, so a ticket left out of the collection is still found.
+    Links on the store's event calendars are followed too (see read_calendar)."""
     base = src["url"].rstrip("/")
-    data = json.loads(http_get(base + "/products.json?limit=250", "application/json"))
     root = base.split("/collections/")[0]
-    out = []
-    for p in data.get("products", []):
-        out.append({
-            "title": p["title"],
-            "url": f"{root}/products/{p['handle']}",
-            "available": any(v.get("available") for v in p.get("variants", [])),
-            "text": p.get("body_html") or "",
-            "price": _price(None, "$" + str((p.get("variants") or [{}])[0].get("price") or "")),
-        })
+    urls = [base + "/products.json?limit=250"]
+    if src.get("newest"):
+        urls.append(f"{root}/products.json?limit={src['newest']}")
+    out = {}
+    for url in urls:
+        for p in json.loads(http_get(url, "application/json")).get("products", []):
+            out.setdefault(p["handle"], _shopify_item(root, p))
+    for cal in src.get("calendars", []):
+        for m in calendar_links(cal):
+            handle = m.group(1)
+            if handle in out:
+                continue
+            try:  # linked from the calendar but not listed in the shop
+                p = json.loads(http_get(f"{root}/products/{handle}.js", "application/json"))
+            except Exception:  # noqa: BLE001  (not published yet; the heads-up covers it)
+                continue
+            for v in p.get("variants", []):
+                v["price"] = f"{(v.get('price') or 0) / 100:.2f}"
+            out[handle] = _shopify_item(root, p)
+    return list(out.values())
+
+
+CALENDARS = {}  # {calendar name: its upcoming Set Champ entries, as last read}
+
+
+def read_calendar(cal):
+    """Set Champ entries on a store's (Elfsight) event calendar, with every
+    button on them. A button that is still hidden but already has a link
+    counts: stores fill it in around the time tickets go up."""
+    data = json.loads(http_get(cal["url"], "application/json"))
+    out, today = [], datetime.now(HOME).date().isoformat()
+    for w in data["data"]["widgets"].values():
+        for e in w["data"]["settings"]["events"]:
+            day = (e.get("start") or {}).get("date") or ""
+            if day < today or not is_sc_ticket(e.get("name") or ""):
+                continue
+            buttons = []
+            for a in e.get("actions") or []:
+                link = ((a.get("link") or {}).get("value") or "").strip()
+                if link or a.get("visible"):
+                    buttons.append({"text": (a.get("text") or "").strip(), "link": link,
+                                    "visible": bool(a.get("visible"))})
+            out.append({"id": e.get("id"), "name": e["name"], "date": day, "buttons": buttons})
     return out
+
+
+def calendar_links(cal):
+    """Shop product links on a calendar's Set Champ entries. A calendar that
+    can't be read never blocks the shop itself."""
+    try:
+        CALENDARS[cal["name"]] = read_calendar(cal)
+    except Exception as err:  # noqa: BLE001
+        print(f"  could not read a store calendar ({type(err).__name__})", file=sys.stderr)
+        CALENDAR_DOWN.setdefault(cal["name"], time.time())
+        return []
+    CALENDAR_DOWN.pop(cal["name"], None)
+    found = [re.search(r"/products/([^/?#]+)", b["link"])
+             for e in CALENDARS[cal["name"]] for b in e["buttons"]]
+    return [m for m in found if m]
+
+
+CALENDAR_DOWN = {}  # {calendar name: when it first failed, while it's failing}
 
 
 def read_bigcommerce(src):
@@ -614,9 +703,9 @@ def dates_in_title(title):
     return [(m, d) for m, d in found if 1 <= m <= 12 and 1 <= d <= 31]
 
 
-def ticket_store(src, title):
+def ticket_store(src, title, vendor=""):
     for store, words in (src.get("host_hint") or {}).items():
-        if any(w in title.lower() for w in words):
+        if any(w in f"{title} {vendor}".lower() for w in words):
             return store
     hinted = set((src.get("host_hint") or {}).keys())
     rest = [s for s in src["stores"] if s not in hinted]
@@ -625,6 +714,9 @@ def ticket_store(src, title):
 
 def match_ticket(ticket, store_prefix, facts_list):
     candidates = [f for f in facts_list if starts(f["store"], [store_prefix])]
+    named = set_in_name(ticket["title"])
+    if named:  # never tie a ticket to another set's event
+        candidates = [f for f in candidates if f["set"] == named or f["set"] not in C.SETS]
     dates = [ticket["date"]] if ticket.get("date") else dates_in_title(ticket["title"])
     if dates:
         hits = [f for f in candidates if (f["local_date"].month, f["local_date"].day) in dates]
@@ -653,41 +745,113 @@ def ticket_cap(ticket):
 
 
 def small_enough(f):
-    return bool(f["cap"]) and f["cap"] <= C.MAX_PLAYERS_FOR_EVERYONE
-
-
-def source_needed(src, state, facts_list):
-    """Every store ticket site is read on every ticket check (at most every
-    TICKET_EVERY_MIN minutes), because a store can put tickets up before its
-    event is on Play Hub, and those get the same @everyone (Dec 21 rule)."""
-    return True
+    if not f["cap"]:  # Play Hub shows 0 seats for stores that sell their own tickets
+        return starts(f["store"], C.ALWAYS_SMALL)
+    return f["cap"] <= C.MAX_PLAYERS_FOR_EVERYONE
 
 
 # {event_id: ticket link} for every matched event, including ones too big for
 # an @everyone. Only used for links on posts and the list, never for pings.
 TICKET_LINKS = {}
 
+# When the bot runs in a loop (loop.py), each store website is read at most
+# this often. 0 = read them on every check. The WATCH in bot_config can put
+# some stores on a faster clock for a while.
+TICKET_EVERY_MIN = float(os.environ.get("TICKET_EVERY_MIN") or 0)
+_SOURCES = {}       # {source name: {"at": last try, "items": last good read, "read": its time}}
+SLACK_S = 20        # checks land a few seconds early or late
 
-def gather_tickets(state, facts_list):
-    """Returns {event_id: ticket} and a list of tickets with no matching event."""
-    by_event, unmatched = {}, []
+
+def watch_active(state, now=None):
+    """The temporary fast watch (bot_config.WATCH): on until every store in it
+    has a ticket that can be bought, or its event has started."""
+    w = getattr(C, "WATCH", None) or {}
+    now = now or datetime.now(HOME)
+    found = (state or {}).get("watch_found", {})
+    return [st for st, end in (w.get("stores") or {}).items()
+            if st not in found and now < datetime.fromisoformat(end).replace(tzinfo=HOME)]
+
+
+def source_every_min(src, state):
+    w = getattr(C, "WATCH", None) or {}
+    if src["name"] in w.get("sources", []) and watch_active(state):
+        if state.get("source_errors", {}).get(src["name"], 0) >= 3:
+            return max(3, w["every_min"])  # the site is pushing back: ease off
+        return w["every_min"]
+    return TICKET_EVERY_MIN
+
+
+def source_failed(src, state, err):
+    """Counts a failed read and tags the owner once per outage."""
+    errors, since = state["source_errors"], state.setdefault("source_fail_since", {})
+    name = src["name"]
+    errors[name] = errors.get(name, 0) + 1
+    since.setdefault(name, now_iso())
+    print(f"  could not read ticket source #{C.TICKET_SOURCES.index(src) + 1} "
+          f"({type(err).__name__})", file=sys.stderr)
+    w = getattr(C, "WATCH", None) or {}
+    down_min = (time.time() - datetime.fromisoformat(since[name]).timestamp()) / 60
+    if name in w.get("sources", []) and watch_active(state):
+        due = down_min >= w.get("fail_warn_min", 10)
+    else:
+        due = errors[name] >= C.SOURCE_FAIL_WARN_AFTER
+    warned = state.setdefault("source_warned", {})
+    if due and name not in warned:
+        warned[name] = now_iso()
+        owner_post(f"⚠️ The bot hasn't been able to read **{name}**'s website for "
+                   f"{down_min:.0f} minutes ({src.get('page') or src['url']}). "
+                   "Ticket alerts for it may be missed until it recovers, so check it by hand.")
+
+
+def read_sources(state):
+    """Reads the ticket sites that are due. A site that fails keeps its last
+    good listings, so an outage never looks like tickets selling out."""
     errors = state.setdefault("source_errors", {})
     for src in C.TICKET_SOURCES:
-        if not source_needed(src, state, facts_list):
+        slot = _SOURCES.setdefault(src["name"], {"at": 0.0, "items": None, "read": None})
+        every = source_every_min(src, state) * 60
+        if every and time.time() - slot["at"] < every - SLACK_S:
             continue
+        slot["at"] = time.time()
         try:
-            items = [t for t in READERS[src["kind"]](src) if is_sc_ticket(t["title"])]
-            errors[src["name"]] = 0
+            items = READERS[src["kind"]](src)
         except Exception as err:  # noqa: BLE001
-            errors[src["name"]] = errors.get(src["name"], 0) + 1
-            print(f"  could not read ticket source #{C.TICKET_SOURCES.index(src) + 1} "
-                  f"({type(err).__name__})", file=sys.stderr)
-            if errors[src["name"]] == C.SOURCE_FAIL_WARN_AFTER:
-                post(f"⚠️ The bot hasn't been able to read **{src['name']}**'s website for a while "
-                     f"({src['url']}). Ticket alerts for that store may be missed until it recovers.")
+            source_failed(src, state, err)
             continue
-        for t in items:
-            store = t.get("store") or ticket_store(src, t["title"])
+        slot.update(items=[t for t in items if is_sc_ticket(t["title"])], read=now_iso(),
+                    near=[t for t in items if is_near_miss(t["title"])])
+        errors[src["name"]] = 0
+        state.get("source_fail_since", {}).pop(src["name"], None)
+        state.get("source_warned", {}).pop(src["name"], None)
+
+
+def is_near_miss(title):
+    """Lorcana listings that might be a Set Champ under an unexpected name."""
+    if is_sc_ticket(title) or "lorcana" not in norm(title) or "weekly" in norm(title):
+        return False
+    days = {(d.month, d.day) for d in (datetime.fromisoformat(x) for x in
+            ((getattr(C, "WATCH", None) or {}).get("stores") or {}).values())}
+    return "champ" in norm(title) or any(d in days for d in dates_in_title(title))
+
+
+def store_read(store):
+    """When this store's ticket site was last read (None: not read this shift).
+    Stores with no ticket site of their own always count as read."""
+    for src in C.TICKET_SOURCES:
+        if starts(store, src["stores"]):
+            return (_SOURCES.get(src["name"]) or {}).get("read")
+    return "playhub"
+
+
+def gather_tickets(state, facts_list):
+    """Returns ({event_id: ticket} for small events, the same for bigger events
+    whose tickets still get a quiet post, [tickets with no matching event])."""
+    read_sources(state)
+    by_event, big, unmatched = {}, {}, []
+    for src in C.TICKET_SOURCES:
+        for t in (_SOURCES.get(src["name"]) or {}).get("items") or []:
+            t = dict(t)
+            store = t.get("store") or ticket_store(src, t["title"], t.get("vendor", ""))
             t["store"] = store
             t["source"] = src["name"]
             t["cap"] = ticket_cap(t)
@@ -696,25 +860,106 @@ def gather_tickets(state, facts_list):
                 TICKET_LINKS[f["id"]] = t["url"]
                 if not f["cap"] and t["cap"]:
                     f["cap"] = t["cap"]  # Play Hub left the cap blank; the store page has it
-                if small_enough(f):  # ticket tracking only for small events
+                if small_enough(f):
                     by_event.setdefault(f["id"], t)
+                elif starts(f["store"], getattr(C, "QUIET_TICKET_POSTS", [])):
+                    big.setdefault(f["id"], t)
             else:
                 unmatched.append(t)
-    return by_event, unmatched
+    return by_event, big, unmatched
 
 
-# When the bot runs in a loop (loop.py), store websites are read at most this
-# often; Play Hub is checked every time. 0 = read them on every check.
-TICKET_EVERY_MIN = float(os.environ.get("TICKET_EVERY_MIN") or 0)
-_TICKETS = {"at": 0.0, "data": None}
+_PLAYHUB = {"at": 0.0, "events": None}
+PLAYHUB_EVERY_MIN = 0  # set by loop.py; 0 = read Play Hub on every check
 
 
-def tickets_for_check(state, facts_list):
-    if _TICKETS["data"] is not None and time.time() - _TICKETS["at"] < TICKET_EVERY_MIN * 60:
-        return _TICKETS["data"]
-    data = gather_tickets(state, facts_list)
-    _TICKETS.update(at=time.time(), data=data)
-    return data
+def playhub_for_check():
+    """Play Hub on its own clock. If it's down, the last good list is used so
+    store ticket alerts keep working."""
+    if _PLAYHUB["events"] is not None and \
+            time.time() - _PLAYHUB["at"] < PLAYHUB_EVERY_MIN * 60 - SLACK_S:
+        return _PLAYHUB["events"]
+    try:
+        events = upcoming_set_champs()
+    except Exception as err:  # noqa: BLE001
+        if _PLAYHUB["events"] is None:
+            raise
+        print(f"  Play Hub read failed ({type(err).__name__}); using the last list", file=sys.stderr)
+        return _PLAYHUB["events"]
+    _PLAYHUB.update(at=time.time(), events=events)
+    return events
+
+
+RESTOCK_GAP_S = 30 * 60  # at most one "seats are back" ping per event in this long
+
+
+def restocked(log, is_open, stamp):
+    """True when seats came back after they were really gone: seen gone on two
+    separate reads (stamp tells reads apart), then open again."""
+    if not is_open:
+        if log.get("closed_reads", 0) < 2 and stamp and stamp != log.get("closed_stamp"):
+            log["closed_stamp"] = stamp
+            log["closed_reads"] = min(log.get("closed_reads", 0) + 1, 2)
+        return False
+    if log.get("closed_reads", 0) < 2:
+        log.pop("closed_reads", None)
+        log.pop("closed_stamp", None)
+        return False
+    last = log.get("pinged_at")
+    if last and time.time() - datetime.fromisoformat(last).timestamp() < RESTOCK_GAP_S:
+        return False  # still armed: pings later if seats are still there
+    log.pop("closed_reads", None)
+    log.pop("closed_stamp", None)
+    log["pinged_at"] = now_iso()
+    return True
+
+
+def watch_heads_up(state, tickets, big, unmatched):
+    """Fast watch: note stores whose tickets can be bought (that ends their
+    fast checks), and tag the owner once for each earlier sign of one."""
+    active = watch_active(state)
+    if not active:
+        return
+    w = C.WATCH
+    warned = state.setdefault("source_warned", {})
+    for cal in w.get("calendars", []):
+        down = CALENDAR_DOWN.get(cal["name"])
+        if not down:
+            warned.pop(cal["name"], None)
+        elif time.time() - down >= w.get("fail_warn_min", 10) * 60 and cal["name"] not in warned:
+            warned[cal["name"]] = now_iso()
+            owner_post(f"⚠️ The bot can't read **{display_name(cal['store'])}**'s event calendar "
+                       f"right now ({cal['page']}). It's still checking the ticket shop.")
+    everything = list(tickets.values()) + list(big.values()) + unmatched
+    for st in active:
+        mine = [t for t in everything if starts(t["store"], [st])
+                and set_in_name(t["title"]) in (None, w.get("set"))]
+        if any(t["available"] for t in mine):
+            state.setdefault("watch_found", {})[st] = now_iso()
+            continue
+        signs = [(f"listing:{t['url']}", f"A ticket page is up, but it can't be bought yet: {t['url']}")
+                 for t in mine]
+        for cal in w.get("calendars", []):
+            if cal["store"] != st:
+                continue
+            for e in CALENDARS.get(cal["name"], []):
+                for b in e["buttons"]:
+                    where = b["link"] or cal["page"]
+                    signs.append((f"calendar:{e['id']}:{b['text']}:{b['link']}",
+                                  f"Its calendar now has a **{b['text'] or 'sign-up'}** button for "
+                                  f"the {e['date'][5:].replace('-', '/')} Set Champ: {where}"))
+        for src in C.TICKET_SOURCES:
+            if src["name"] in w["sources"]:
+                for t in (_SOURCES.get(src["name"]) or {}).get("near") or []:
+                    if ticket_store(src, t["title"], t.get("vendor", "")) == st:
+                        signs.append((f"near:{t['url']}",
+                                      f"New Lorcana listing that might be it: {t['title']} {t['url']}"))
+        seen = state.setdefault("watch_signs", {})
+        for key, text in signs:
+            if key not in seen:
+                seen[key] = now_iso()
+                owner_post(f"👀 **Early sign: {display_name(st)} Set Champ**\n{text}\n"
+                           "-# Only you were tagged. The normal post goes out when tickets can be bought.")
 
 
 # ---------------------------------------------------------------- formatting
@@ -891,14 +1136,16 @@ def _main():
     state = state or {"events": {}, "tickets": {}, "unmatched_tickets": {}}
 
     print("Checking Play Hub…")
-    raw = upcoming_set_champs()
+    raw = playhub_for_check()
     facts_list = [event_facts(e) for e in raw]
     print(f"  {len(facts_list)} upcoming Set Championships within {C.RADIUS_MILES} miles")
-    tickets, unmatched = tickets_for_check(state, facts_list)
-    print(f"  {len(tickets)} matched ticket listing(s), {len(unmatched)} unmatched")
+    tickets, big, unmatched = gather_tickets(state, facts_list)
+    print(f"  {len(tickets) + len(big)} matched ticket listing(s), {len(unmatched)} unmatched")
 
     # Ticket log: when each listing first appeared and when it sold out.
-    for t in list(tickets.values()) + unmatched:
+    if not first_run:
+        watch_heads_up(state, tickets, big, unmatched)
+    for t in list(tickets.values()) + list(big.values()) + unmatched:
         log = state["tickets"].setdefault(t["url"], {"title": t["title"], "first_seen": now_iso()})
         if not t["available"] and "sold_out_at" not in log:
             log["sold_out_at"] = now_iso()
@@ -906,7 +1153,7 @@ def _main():
     for f in facts_list:
         ev = state["events"].setdefault(f["id"], {"posted": False, "everyone": False})
         ev["start"] = f["start"].isoformat()
-        ticket = tickets.get(f["id"])
+        ticket = tickets.get(f["id"]) or big.get(f["id"])
         if ticket and not ticket["available"]:
             ev["sold_out"] = True
         ticket_open = bool(ticket and ticket["available"])
@@ -922,10 +1169,17 @@ def _main():
             ev.update(posted=True, everyone=is_open and can_ping, ticket=bool(ticket))
             continue
 
+        # Seats that come back after an event filled up ping again.
+        stamp = f"{store_read(f['store'])}|{_PLAYHUB['at']}" if store_read(f["store"]) else None
+        back = can_ping and ev["everyone"] and f["start"] > datetime.now(timezone.utc) \
+            and restocked(ev, is_open, stamp)
+
         block = event_block(f, ticket, with_note=True)
         if is_open and can_ping and not ev["everyone"]:
             signup_alert(f, ticket)
-            ev.update(posted=True, everyone=True, ticket=bool(ticket))
+            ev.update(posted=True, everyone=True, ticket=bool(ticket), pinged_at=now_iso())
+        elif back:
+            signup_alert(f, ticket, restock=True)
         elif not ev["posted"]:
             why = ""
             if ticket and not ticket["available"]:
@@ -935,14 +1189,16 @@ def _main():
                     else "\n-# Registration isn't open yet."
             post(f"🆕 **New Set Championship posted**\n\n{block}{why}")
             ev.update(posted=True, ticket=bool(ticket))
-        elif ticket and not ev.get("ticket"):
+        elif ticket and ticket["available"] and not ev.get("ticket"):
             post(f"🎟️ **Tickets are up**\n\n{block}\n\n👉 [Buy ticket]({ticket['url']})")
             ev["ticket"] = True
 
     # Tickets we couldn't tie to a Play Hub event yet.
     for t in unmatched:
         seen = state["unmatched_tickets"]
-        if t["url"] in seen or not t["available"]:
+        again = t["url"] in state.get("ticket_pinged", {}) and not first_run and restocked(
+            state["tickets"][t["url"]], t["available"], (_SOURCES.get(t["source"]) or {}).get("read"))
+        if (t["url"] in seen and not again) or not t["available"]:
             continue  # only tickets with seats left to pick up
         cap = t.get("cap")
         small = starts(t["store"], C.ALWAYS_SMALL) or (bool(cap) and cap <= C.MAX_PLAYERS_FOR_EVERYONE)
@@ -974,7 +1230,9 @@ def _main():
                 year = today.year + (1 if (m, d) < (today.month, today.day) else 0)
                 when = datetime(year, m, d).strftime("%A, %B ") + str(d)
             alert_post(display_name(t["store"]), "", t["title"], when,
-                       seats_text(cap, t.get("left")), t.get("price"), t["url"], None, note)
+                       seats_text(cap, t.get("left")), t.get("price"), t["url"], None, note,
+                       restock=again, cart_url=t.get("cart"))
+            state["tickets"][t["url"]]["pinged_at"] = now_iso()
         else:
             post(f"🎟️ **Set Championship tickets found**\n\n{block}\n\n{buy}")
 
@@ -986,7 +1244,7 @@ def _main():
         if start and datetime.fromisoformat(start) < cutoff:
             del state["events"][eid]
 
-    edit_or_post_pinned(state, pinned_payload(facts_list, tickets))
+    edit_or_post_pinned(state, pinned_payload(facts_list, {**big, **tickets}))
     remember_alerts(state.setdefault("alerts", []), SENT)
     cleanup_alerts(state["alerts"], WEBHOOK)
     state["runs"] = (state.get("runs", []) + [now_iso()])[-12:]

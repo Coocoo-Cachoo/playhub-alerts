@@ -8,7 +8,8 @@ as this one ends. Times are Pacific:
   12 AM - 7 AM               off (a shift that reaches midnight stops)
   Saturday 10:30 AM - 1:30 PM  Play Hub every 2 min
   any other time             Play Hub every 5 min
-  store ticket websites      at most every 5 min (TICKET_EVERY_MIN)
+  store ticket websites      at most every 5 min (TICKET_EVERY_MIN), or faster
+                             for stores on the temporary WATCH in bot_config
   Local Qualifiers           every LQ_CHECK_EVERY_MIN (5 min, not faster on Saturdays)
 
 Memory is pushed to the private repo as soon as something that matters
@@ -35,7 +36,7 @@ SAVE_EVERY_S = 30 * 60
 PUSH = os.environ.get("DRY_RUN") != "1" and os.environ.get("NO_PUSH") != "1"
 
 # Bookkeeping that changes every check; not worth a commit on its own.
-VOLATILE = {"runs", "channel_checked_at", "source_errors"}
+VOLATILE = {"runs", "channel_checked_at", "source_errors", "source_fail_since"}
 VOLATILE_LQ = {"last_check", "last_edit"}
 
 
@@ -46,6 +47,14 @@ def minutes_between_checks(now):
     if now.weekday() == 5 and (10, 30) <= (now.hour, now.minute) < (13, 30):
         return 2
     return 5
+
+
+def wake_every(now, state):
+    """How often to wake up: the Play Hub clock, or the fast watch's if it's on."""
+    every = minutes_between_checks(now)
+    if every and bot.watch_active(state, now):
+        return min(every, bot.C.WATCH["every_min"])
+    return every
 
 
 def next_check(now, every):
@@ -112,6 +121,7 @@ def main():
             print(f"{now:%-I:%M %p}: off hours (12-7 AM); ending this shift.")
             break
 
+        bot.PLAYHUB_EVERY_MIN = every
         try:
             bot.main()
         except Exception:  # noqa: BLE001  (bot.main saved the error; keep the shift going)
@@ -124,7 +134,7 @@ def main():
             if push_state():
                 saved_key, saved_at = key, time.monotonic()
 
-        wake = next_check(datetime.now(PT), every)
+        wake = next_check(datetime.now(PT), wake_every(datetime.now(PT), bot.load_state()) or every)
         wait = (wake - datetime.now(PT)).total_seconds()
         if time.monotonic() - started + wait + CHECK_BUDGET_S > SHIFT_S:
             print("Shift time used up; the next run takes over.")

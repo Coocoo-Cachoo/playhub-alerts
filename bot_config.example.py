@@ -78,3 +78,21 @@ LQ_ZONES = [
 ]
 
 LQ_CHECK_EVERY_MIN = 5
+
+# ---------------------------------------------------------------- extras
+# Tagged alone for early signs and when a ticket website can't be read.
+OWNER_MENTION = LQ_MENTION
+
+# Stores whose bigger events (over the @everyone limit) still get a quiet
+# "Tickets are up" post when their own tickets go on sale.
+QUIET_TICKET_POSTS = []
+
+# A temporary fast watch. While any store in it has no ticket on sale and its
+# event hasn't started, its ticket site is read every "every_min" minutes.
+WATCH = {}
+# WATCH = {
+#     "set": "Hyperia City", "every_min": 1, "fail_warn_min": 10,
+#     "sources": ["Ticket source name"],
+#     "stores": {"Store name": "2027-01-02T10:00"},   # event start, home time
+#     "calendars": [{"name": "cal", "store": "Store name", "url": "...", "page": "..."}],
+# }

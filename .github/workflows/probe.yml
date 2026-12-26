@@ -1,0 +1,39 @@
+name: Read test (no posts)
+on:
+  push:
+    branches: [fast-ticket-watch]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ vars.PRIVATE_REPO }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: fast-ticket-watch
+          path: private
+      - uses: actions/setup-python@v6
+        with: {python-version: "3.12"}
+      - run: pip install --quiet beautifulsoup4
+      - name: Read each source once a minute, print counts only
+        env: {BOT_PRIVATE_DIR: private, DRY_RUN: "1"}
+        run: |
+          python - <<'P'
+          import time, bot
+          src = next(s for s in bot.C.TICKET_SOURCES if s["name"] in bot.C.WATCH["sources"])
+          for i in range(6):
+              t = time.time()
+              try:
+                  items = bot.read_shopify(src)
+                  print(i, "listings", len(items), "set champ", sum(bot.is_sc_ticket(x["title"]) for x in items),
+                        "near", sum(bot.is_near_miss(x["title"]) for x in items),
+                        "calendars", [[len(e["buttons"]) for e in bot.CALENDARS.get(c["name"], [])] for c in src["calendars"]],
+                        "down", len(bot.CALENDAR_DOWN), f"{time.time()-t:.1f}s", flush=True)
+              except Exception as e:
+                  print(i, "FAILED", type(e).__name__, getattr(e, "code", ""), flush=True)
+              time.sleep(max(0, 60 - (time.time() - t)) if i < 5 else 0)
+          P

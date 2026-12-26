@@ -752,6 +752,9 @@ def ticket_cap(ticket):
     text = re.sub(r"<[^>]+>", " ", f"{ticket.get('title', '')} {ticket.get('text', '')}")
     for pat in CAP_PATTERNS:
         for m in re.finditer(pat, text, re.I):
+            if re.search(r"\b(?:top|first|1st|place|placing|finishers?)\W*$",
+                         text[max(0, m.start() - 12):m.start()], re.I):
+                continue  # "Top 8 players" is a cut or prize line, not the seat cap
             n = int(m.group(1))
             if 4 <= n <= 256:
                 return n
@@ -896,8 +899,10 @@ def playhub_for_check():
     try:
         events = upcoming_set_champs()
     except Exception as err:  # noqa: BLE001
-        if _PLAYHUB["events"] is None:
-            raise
+        if _PLAYHUB["events"] is None:  # no list yet this shift: still check store tickets
+            print(f"  Play Hub read failed ({type(err).__name__}); checking store tickets without it",
+                  file=sys.stderr)
+            return None
         print(f"  Play Hub read failed ({type(err).__name__}); using the last list", file=sys.stderr)
         return _PLAYHUB["events"]
     _PLAYHUB.update(at=time.time(), events=events)
@@ -1132,12 +1137,16 @@ def pinned_payload(facts_list, tickets):
 
 
 # ---------------------------------------------------------------- main
+_LIVE = {}  # this check's state, so a late error can't undo pings already sent
+
+
 def main():
+    _LIVE.clear()
     try:
         _main()
     except Exception:
         import traceback
-        state = load_state() or {"events": {}, "tickets": {}, "unmatched_tickets": {}}
+        state = _LIVE.get("state") or load_state() or {"events": {}, "tickets": {}, "unmatched_tickets": {}}
         state["last_error"] = {"at": now_iso(), "error": traceback.format_exc()[-1500:]}
         state["runs"] = (state.get("runs", []) + [now_iso() + " FAILED"])[-12:]
         save_state(state)
@@ -1148,10 +1157,12 @@ def _main():
     state = load_state()
     first_run = state is None
     state = state or {"events": {}, "tickets": {}, "unmatched_tickets": {}}
+    _LIVE["state"] = state
 
     print("Checking Play Hub…")
     raw = playhub_for_check()
-    facts_list = [event_facts(e) for e in raw]
+    playhub_ok = raw is not None
+    facts_list = [event_facts(e) for e in raw or []]
     print(f"  {len(facts_list)} upcoming Set Championships within {C.RADIUS_MILES} miles")
     tickets, big, unmatched = gather_tickets(state, facts_list)
     print(f"  {len(tickets) + len(big)} matched ticket listing(s), {len(unmatched)} unmatched")
@@ -1258,7 +1269,8 @@ def _main():
         if start and datetime.fromisoformat(start) < cutoff:
             del state["events"][eid]
 
-    edit_or_post_pinned(state, pinned_payload(facts_list, {**big, **tickets}))
+    if playhub_ok:  # never blank the pinned list because Play Hub is down
+        edit_or_post_pinned(state, pinned_payload(facts_list, {**big, **tickets}))
     remember_alerts(state.setdefault("alerts", []), SENT)
     cleanup_alerts(state["alerts"], WEBHOOK)
     state["runs"] = (state.get("runs", []) + [now_iso()])[-12:]

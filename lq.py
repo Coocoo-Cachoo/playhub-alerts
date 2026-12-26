@@ -292,14 +292,15 @@ def run(state):
     print(f"  {len(seen_now)} LQ Set Champ(s) inside the drive limits")
 
     for t, e in new_templates.items():
-        lq["templates_seen"].append(t)
         if first:
+            lq["templates_seen"].append(t)
             continue
         f = bot.event_facts(e)
         send("🧩 **New Set Championship template spotted on Play Hub.** "
              "This is often a new season's LQ flag. If it's an LQ, add it to LQ_TEMPLATES.\n"
              f"Template `{t}`\nExample: **{bot.display_name(f['store'])}**, {f['city']} · {f['url']}",
              ping=C.LQ_MENTION)
+        lq["templates_seen"].append(t)  # marked after posting, so a failed post is tried again
 
     boards = {t: [] for t, _, _ in boards_in_order()}
     for eid, (e, zone, mins) in seen_now.items():
@@ -307,15 +308,17 @@ def run(state):
         title = board_for(zone, mins)
         boards[title].append((f, e, mins))
         rec = lq["events"].get(eid)
-        lq["events"][eid] = {"zone": zone["name"], "start": f["start"].isoformat(),
-                             "store": f["store"], "url": f["url"]}
+        new_rec = {"zone": zone["name"], "start": f["start"].isoformat(),
+                   "store": f["store"], "url": f["url"]}
         if rec or first:
+            lq["events"][eid] = new_rec
             continue
         small = zone.get("everyone_max_cap") and f["cap"] and f["cap"] <= zone["everyone_max_cap"]
         when = f["start"].astimezone(f["tz"]).strftime("%a %b %-d")
         send(f"🏅 **New LQ Set Champ** · {title}\n"
              f"{when} · {event_line(f, e, mins, title != zone['boards'][0][1])}",
              ping="everyone" if small else zone["ping"])
+        lq["events"][eid] = new_rec  # marked after posting, so a failed post is tried again
 
     update_message(lq, board_message(boards))
 

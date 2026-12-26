@@ -976,9 +976,13 @@ def watch_heads_up(state, tickets, big, unmatched):
         seen = state.setdefault("watch_signs", {})
         for key, text in signs:
             if key not in seen:
+                try:
+                    owner_post(f"👀 **Early sign: {display_name(st)} Set Champ**\n{text}\n"
+                               "-# Only you were tagged. The normal post goes out when tickets can be bought.")
+                except Exception as err:  # noqa: BLE001  (never let it hold up the ticket alerts)
+                    print(f"  early-sign post failed ({type(err).__name__}); will retry", file=sys.stderr)
+                    continue
                 seen[key] = now_iso()
-                owner_post(f"👀 **Early sign: {display_name(st)} Set Champ**\n{text}\n"
-                           "-# Only you were tagged. The normal post goes out when tickets can be bought.")
 
 
 # ---------------------------------------------------------------- formatting
@@ -1230,8 +1234,8 @@ def _main():
         if cap and not small:
             seen[t["url"]] = now_iso()
             continue  # over 16: Play Hub will post it quietly
-        seen[t["url"]] = now_iso()
         if first_run:
+            seen[t["url"]] = now_iso()
             if small:
                 state.setdefault("ticket_pinged", {})[t["url"]] = now_iso()
             continue
@@ -1245,9 +1249,9 @@ def _main():
         if not small:
             post(f"🎟️ **Set Championship tickets found**\n\n{block}\n\n{buy}\n"
                  f"-# Seat count isn't listed yet. You'll get a ping if it's {C.MAX_PLAYERS_FOR_EVERYONE} or fewer.")
+            seen[t["url"]] = now_iso()  # marked after posting, so a failed post is tried again
             continue
         if ping:
-            state.setdefault("ticket_pinged", {})[t["url"]] = now_iso()
             when = None
             if t.get("date"):
                 m, d = t["date"]
@@ -1257,9 +1261,11 @@ def _main():
             alert_post(display_name(t["store"]), "", t["title"], when,
                        seats_text(cap, t.get("left")), t.get("price"), t["url"], None, note,
                        restock=again, cart_url=t.get("cart"))
+            state.setdefault("ticket_pinged", {})[t["url"]] = now_iso()
             state["tickets"][t["url"]]["pinged_at"] = now_iso()
         else:
             post(f"🎟️ **Set Championship tickets found**\n\n{block}\n\n{buy}")
+        seen[t["url"]] = now_iso()
 
     # Forget events that have passed (not ones that merely vanished from one
     # check, so a Play Hub hiccup can't cause repeat posts).

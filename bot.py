@@ -439,10 +439,23 @@ def _shopify_item(root, p):
     }
 
 
+def _shopify_product(root, handle):
+    """One product by its own address, listed in the shop or not."""
+    p = json.loads(http_get(f"{root}/products/{handle}.js", "application/json"))
+    for v in p.get("variants", []):
+        v["price"] = f"{(v.get('price') or 0) / 100:.2f}"
+    return _shopify_item(root, p)
+
+
+DIRECT = {}  # {product handle: its last good read}, for the "direct" pages
+
+
 def read_shopify(src):
     """A Shopify collection. "newest" in the source also reads the whole shop's
     newest products, so a ticket left out of the collection is still found.
-    Links on the store's event calendars are followed too (see read_calendar)."""
+    Links on the store's event calendars are followed too (see read_calendar).
+    "direct" is {product handle: store name}: exact product pages to open even
+    when the shop doesn't list them."""
     base = src["url"].rstrip("/")
     root = base.split("/collections/")[0]
     urls = [base + "/products.json?limit=250"]
@@ -458,12 +471,21 @@ def read_shopify(src):
             if handle in out:
                 continue
             try:  # linked from the calendar but not listed in the shop
-                p = json.loads(http_get(f"{root}/products/{handle}.js", "application/json"))
+                out[handle] = _shopify_product(root, handle)
             except Exception:  # noqa: BLE001  (not published yet; the heads-up covers it)
                 continue
-            for v in p.get("variants", []):
-                v["price"] = f"{(v.get('price') or 0) / 100:.2f}"
-            out[handle] = _shopify_item(root, p)
+    for handle, store in (src.get("direct") or {}).items():
+        if handle in out:
+            continue
+        try:
+            DIRECT[handle] = {**_shopify_product(root, handle), "store": store}
+        except urllib.error.HTTPError as err:
+            if err.code in (404, 410):
+                DIRECT.pop(handle, None)  # not live (yet, or any more)
+        except Exception as err:  # noqa: BLE001  (a hiccup: keep the last good read)
+            print(f"  direct ticket page read failed ({type(err).__name__})", file=sys.stderr)
+        if handle in DIRECT:
+            out[handle] = DIRECT[handle]
     return list(out.values())
 
 

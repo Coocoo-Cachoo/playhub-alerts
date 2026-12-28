@@ -343,7 +343,8 @@ def find_set_championships(events):
     chosen = []
     for template, evs in by_template.items():
         named = [e for e in evs if re.search(r"set\s*champ", e.get("name") or "", re.I)]
-        if len(named) / len(evs) < 0.6:
+        known = template in getattr(C, "REGULAR_TEMPLATES", {}) or template in getattr(C, "LQ_TEMPLATES", {})
+        if not known and len(named) / len(evs) < 0.6:
             continue
         sets = Counter(x for x in (set_in_name(e.get("name")) for e in evs) if x)
         label = sets.most_common(1)[0][0] if sets else None
@@ -900,7 +901,8 @@ def gather_tickets(state, facts_list):
                 if not f["cap"] and t["cap"]:
                     f["cap"] = t["cap"]  # Play Hub left the cap blank; the store page has it
                 if small_enough(f):
-                    by_event.setdefault(f["id"], t)
+                    if f["id"] not in by_event or (t["available"] and not by_event[f["id"]]["available"]):
+                        by_event[f["id"]] = t
                 elif starts(f["store"], getattr(C, "QUIET_TICKET_POSTS", [])):
                     big.setdefault(f["id"], t)
             else:
@@ -908,7 +910,7 @@ def gather_tickets(state, facts_list):
     return by_event, big, unmatched
 
 
-_PLAYHUB = {"at": 0.0, "events": None}
+_PLAYHUB = {"at": 0.0, "events": None, "failed": False}
 PLAYHUB_EVERY_MIN = 0  # set by loop.py; 0 = read Play Hub on every check
 
 
@@ -921,14 +923,45 @@ def playhub_for_check():
     try:
         events = upcoming_set_champs()
     except Exception as err:  # noqa: BLE001
+        _PLAYHUB["failed"] = True
         if _PLAYHUB["events"] is None:  # no list yet this shift: still check store tickets
             print(f"  Play Hub read failed ({type(err).__name__}); checking store tickets without it",
                   file=sys.stderr)
             return None
         print(f"  Play Hub read failed ({type(err).__name__}); using the last list", file=sys.stderr)
         return _PLAYHUB["events"]
-    _PLAYHUB.update(at=time.time(), events=events)
+    _PLAYHUB.update(at=time.time(), events=events, failed=False)
     return events
+
+
+BLIND_WARN_MIN = 15  # tag the owner after this long without a usable Play Hub read
+
+
+def minutes_since(iso):
+    return (time.time() - datetime.fromisoformat(iso).timestamp()) / 60
+
+
+def warn_if_blind(state):
+    """Tags the owner once per outage when Play Hub can't be read, or answers
+    in a way the bot can't use, because then every alert goes quiet."""
+    events, why = _PLAYHUB["events"], None
+    ahead = any(ev.get("start") and datetime.fromisoformat(ev["start"]) > datetime.now(timezone.utc)
+                for ev in state.get("events", {}).values())
+    if _PLAYHUB["failed"]:
+        why = "hasn't been able to read Play Hub"
+    elif not events and ahead:
+        why = "has been getting an empty Set Champ list from Play Hub"
+    elif events and not any((e.get("settings") or {}).get("event_lifecycle_status") for e in events):
+        why = "hasn't been able to tell whether sign-ups are open on Play Hub"
+    if not why:
+        state.pop("blind", None)
+        return
+    blind = state.setdefault("blind", {"since": now_iso()})
+    down = minutes_since(blind["since"])
+    if down >= BLIND_WARN_MIN and "warned" not in blind:
+        owner_post(f"⚠️ The bot {why} for {down:.0f} minutes. New events and open sign-ups "
+                   "may be missed until it recovers, so check Play Hub by hand.")
+        blind["warned"] = now_iso()  # marked after posting, so a failed post is tried again
 
 
 RESTOCK_GAP_S = 30 * 60  # at most one "seats are back" ping per event in this long
@@ -1154,9 +1187,10 @@ def pinned_payload(facts_list, tickets):
         embeds = build(False)  # drop store notes to fit Discord's limits
     while (total(embeds) > 5900 or len(embeds) > 10) and embeds:
         last = embeds[-1]
-        cut = last["description"].rsplit("\n\n", 1)
+        more = "\n\n-# …more on Play Hub"
+        cut = last["description"].removesuffix(more).rsplit("\n\n", 1)
         if len(cut) == 2:
-            last["description"] = cut[0] + "\n\n-# …more on Play Hub"
+            last["description"] = cut[0] + more
         else:
             embeds.pop()
     return {"content": content, "embeds": embeds}
@@ -1188,7 +1222,14 @@ def _main():
     print("Checking Play Hub…")
     raw = playhub_for_check()
     playhub_ok = raw is not None
-    facts_list = [event_facts(e) for e in raw or []]
+    if not first_run:
+        warn_if_blind(state)
+    facts_list = []
+    for e in raw or []:
+        try:
+            facts_list.append(event_facts(e))
+        except Exception as err:  # noqa: BLE001
+            print(f"  skipped one Play Hub event ({type(err).__name__})", file=sys.stderr)
     print(f"  {len(facts_list)} upcoming Set Championships within {C.RADIUS_MILES} miles")
     tickets, big, unmatched = gather_tickets(state, facts_list)
     print(f"  {len(tickets) + len(big)} matched ticket listing(s), {len(unmatched)} unmatched")
@@ -1202,6 +1243,8 @@ def _main():
             log["sold_out_at"] = now_iso()
 
     for f in facts_list:
+        if f["start"] <= datetime.now(timezone.utc):
+            continue  # already started (or an old list during an outage): nothing to announce
         ev = state["events"].setdefault(f["id"], {"posted": False, "everyone": False})
         ev["start"] = f["start"].isoformat()
         ticket = tickets.get(f["id"]) or big.get(f["id"])
@@ -1313,8 +1356,16 @@ def _main():
         except Exception as err:  # noqa: BLE001  (never let it break Set Champs alerts)
             import traceback
             print(f"  LQ check failed ({type(err).__name__})", file=sys.stderr)
-            state.setdefault("lq", {})["last_error"] = {
-                "at": now_iso(), "error": traceback.format_exc()[-1500:]}
+            bad = state.setdefault("lq", {})
+            bad["last_error"] = {"at": now_iso(), "error": traceback.format_exc()[-1500:]}
+            if minutes_since(bad.setdefault("fail_since", now_iso())) >= BLIND_WARN_MIN \
+                    and not bad.get("fail_warned"):
+                owner_post("⚠️ The Local Qualifier check has been failing for "
+                           f"{minutes_since(bad['fail_since']):.0f} minutes. Set Champ alerts still work.")
+                bad["fail_warned"] = now_iso()
+        else:
+            for k in ("fail_since", "fail_warned"):
+                (state.get("lq") or {}).pop(k, None)
         save_state(state)
     print("Done." + (" (first run: saved what's posted now, no pings)" if first_run else ""))
 

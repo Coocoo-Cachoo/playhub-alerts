@@ -305,6 +305,8 @@ def run(state):
     boards = {t: [] for t, _, _ in boards_in_order()}
     for eid, (e, zone, mins) in seen_now.items():
         f = bot.event_facts(e)
+        if f["start"] <= datetime.now(timezone.utc):
+            continue  # already started
         title = board_for(zone, mins)
         boards[title].append((f, e, mins))
         rec = lq["events"].get(eid)

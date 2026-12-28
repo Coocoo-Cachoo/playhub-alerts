@@ -108,12 +108,24 @@ def wait_for_morning():
         time.sleep(wait + 1)
 
 
+CRASH_WARN_MIN = 10
+
+
+def tell_owner(text):
+    """Best effort: the crash may be Discord itself."""
+    try:
+        bot.owner_post(text)
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+
+
 def main():
     started = time.monotonic()
     wait_for_morning()
     saved_key = meaningful(bot.load_state())
     saved_at = time.monotonic()
-    checks = 0
+    checks = crashes = 0
+    crashing_since, told = None, False
     while True:
         now = datetime.now(PT)
         every = minutes_between_checks(now)
@@ -124,8 +136,15 @@ def main():
         bot.PLAYHUB_EVERY_MIN = every
         try:
             bot.main()
+            crashing_since = None
         except Exception:  # noqa: BLE001  (bot.main saved the error; keep the shift going)
             traceback.print_exc()
+            crashes += 1
+            crashing_since = crashing_since or time.monotonic()
+            if not told and time.monotonic() - crashing_since >= CRASH_WARN_MIN * 60:
+                told = True
+                tell_owner("⚠️ The bot has crashed on every check for the last "
+                           f"{CRASH_WARN_MIN} minutes, so no alerts go out until it's fixed.")
         checks += 1
         sys.stdout.flush()
 
@@ -146,6 +165,8 @@ def main():
 
     push_state()
     print(f"{checks} check(s) this shift.")
+    if crashes > checks / 2:  # end as failed, so GitHub sends its failure email
+        sys.exit(f"{crashes} of {checks} checks crashed this shift.")
 
 
 if __name__ == "__main__":

@@ -425,68 +425,79 @@ def is_sc_ticket(title):
     return "lorcana" in t or any(norm(st).replace(" ", "") in t for st in C.SETS)
 
 
+# Shopify refuses unidentified bots on its shop pages and feeds, and points them
+# to each shop's own lookup service for agents (see the shop's /agents.md). It
+# needs a link to a small public profile saying what the bot can do.
+AGENT_PROFILE = (f"https://cdn.jsdelivr.net/gh/{os.environ.get('GITHUB_REPOSITORY') or 'OWNER/REPO'}"
+                 "@main/agent-profile.json")
+SHOP_EVERY_MIN = 5  # never faster than this, even on the fast watch
+
+
+def shop_call(root, tool, catalog):
+    body = {"jsonrpc": "2.0", "method": "tools/call", "id": 1, "params": {
+        "name": tool, "arguments": {
+            "meta": {"ucp-agent": {"profile": AGENT_PROFILE}},
+            "catalog": {**catalog, "context": {"address_country": "US"}}}}}
+    req = urllib.request.Request(f"{root}/api/ucp/mcp", data=json.dumps(body).encode(), headers={
+        "Content-Type": "application/json", "Accept": "application/json",
+        "User-Agent": PLAYHUB_HEADERS["User-Agent"]})
+    with urllib.request.urlopen(req, timeout=40) as r:
+        d = json.loads(r.read().decode("utf-8", "replace"))
+    found = ((d.get("result") or {}).get("structuredContent") or {}).get("products")
+    if d.get("error") or found is None:
+        raise ValueError("the shop's lookup service gave an error")
+    return found
+
+
+def shop_search(root, query):
+    return shop_call(root, "search_catalog", {"query": query, "pagination": {"limit": 50}})
+
+
+def shop_lookup(root, numbers):
+    return shop_call(root, "lookup_catalog",
+                     {"ids": [f"gid://shopify/Product/{n}" for n in numbers]})
+
+
 def _shopify_item(root, p):
     variants = p.get("variants") or [{}]
-    open_v = next((v for v in variants if v.get("available")), None)
-    price = str((open_v or variants[0]).get("price") or "")
+    open_v = next((v for v in variants if (v.get("availability") or {}).get("available")), None)
+    cents = ((open_v or variants[0]).get("price") or {}).get("amount")
+    number = str((open_v or {}).get("id") or "").rsplit("/", 1)[-1]
     return {
         "title": p["title"],
-        "url": f"{root}/products/{p['handle']}",
+        "url": p.get("url") or f"{root}/products/{p['handle']}",
         "available": bool(open_v),
-        "text": p.get("body_html") or p.get("description") or "",
-        "vendor": p.get("vendor") or "",
-        "price": _price(None, "$" + price),
-        "cart": f"{root}/cart/{open_v['id']}:1" if open_v and open_v.get("id") else None,
+        "text": (p.get("description") or {}).get("html") or "",
+        "vendor": "",
+        "price": _price(None, f"${cents / 100:.2f}" if cents else "$"),
+        "cart": f"{root}/cart/{number}:1" if number.isdigit() else None,
     }
 
 
-def _shopify_product(root, handle):
-    """One product by its own address, listed in the shop or not."""
-    p = json.loads(http_get(f"{root}/products/{handle}.js", "application/json"))
-    for v in p.get("variants", []):
-        v["price"] = f"{(v.get('price') or 0) / 100:.2f}"
-    return _shopify_item(root, p)
-
-
-DIRECT = {}  # {product handle: its last good read}, for the "direct" pages
-
-
 def read_shopify(src):
-    """A Shopify collection. "newest" in the source also reads the whole shop's
-    newest products, so a ticket left out of the collection is still found.
-    Links on the store's event calendars are followed too (see read_calendar).
-    "direct" is {product handle: store name}: exact product pages to open even
-    when the shop doesn't list them."""
-    base = src["url"].rstrip("/")
-    root = base.split("/collections/")[0]
-    urls = [base + "/products.json?limit=250"]
-    if src.get("newest"):
-        urls.append(f"{root}/products.json?limit={src['newest']}")
-    out = {}
-    for url in urls:
-        for p in json.loads(http_get(url, "application/json")).get("products", []):
-            out.setdefault(p["handle"], _shopify_item(root, p))
+    """Lorcana listings from a Shopify shop's lookup service for agents.
+    "expect_any" in the source means an empty answer counts as a failed read
+    (a shop that always has Lorcana listings).
+    "ids" is {product number: store name}: exact listings to read as well, for
+    ones the shop's search leaves out."""
     for cal in src.get("calendars", []):
-        for m in calendar_links(cal):
-            handle = m.group(1)
-            if handle in out:
-                continue
-            try:  # linked from the calendar but not listed in the shop
-                out[handle] = _shopify_product(root, handle)
-            except Exception:  # noqa: BLE001  (not published yet; the heads-up covers it)
-                continue
-    for handle, store in (src.get("direct") or {}).items():
-        if handle in out:
-            continue
-        try:
-            DIRECT[handle] = {**_shopify_product(root, handle), "store": store}
-        except urllib.error.HTTPError as err:
-            if err.code in (404, 410):
-                DIRECT.pop(handle, None)  # not live (yet, or any more)
-        except Exception as err:  # noqa: BLE001  (a hiccup: keep the last good read)
-            print(f"  direct ticket page read failed ({type(err).__name__})", file=sys.stderr)
-        if handle in DIRECT:
-            out[handle] = DIRECT[handle]
+        calendar_links(cal)
+    root = src["url"].split("/collections/")[0].rstrip("/")
+    queries = ["lorcana set championship"]
+    current = (getattr(C, "WATCH", None) or {}).get("set")
+    if current:
+        queries.append(f"{current} set championship")
+    out = {}
+    for q in queries:
+        for p in shop_search(root, q):
+            out.setdefault(p["handle"], _shopify_item(root, p))
+    ids = src.get("ids") or {}
+    if out and ids:
+        for p in shop_lookup(root, list(ids)):
+            number = str(p.get("id") or "").rsplit("/", 1)[-1]
+            out[p["handle"]] = {**_shopify_item(root, p), "store": ids.get(number)}
+    if src.get("expect_any") and not out:
+        raise ValueError("the shop's lookup service came back empty")
     return list(out.values())
 
 
@@ -828,6 +839,8 @@ def hold_seconds(err, failures):
 
 def source_every_min(src, state):
     w = getattr(C, "WATCH", None) or {}
+    if src["kind"] == "shopify":
+        return max(SHOP_EVERY_MIN, TICKET_EVERY_MIN)
     eased = state.get("source_eased", {}).get(src["name"])
     if eased and time.time() - datetime.fromisoformat(eased).timestamp() < EASED_HOURS * 3600:
         return max(EASED_MIN, TICKET_EVERY_MIN)

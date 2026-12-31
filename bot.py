@@ -812,8 +812,25 @@ def watch_active(state, now=None):
             if st not in found and now < datetime.fromisoformat(end).replace(tzinfo=HOME)]
 
 
+LIMIT_CODES = (403, 429, 430)   # "too many automated requests" / not welcome
+EASED_MIN, EASED_HOURS = 5, 24  # after a refusal: this slow, for this long
+
+
+def hold_seconds(err, failures):
+    """How long to leave a site alone after it refused a read: what it asks for
+    (Retry-After), and at least 2, 4, 8, then 15 minutes as refusals repeat."""
+    try:
+        asked = float((err.headers or {}).get("Retry-After") or 0)
+    except (AttributeError, TypeError, ValueError):
+        asked = 0
+    return max(min(asked, 3600), min(15, 2 ** min(failures, 4)) * 60)
+
+
 def source_every_min(src, state):
     w = getattr(C, "WATCH", None) or {}
+    eased = state.get("source_eased", {}).get(src["name"])
+    if eased and time.time() - datetime.fromisoformat(eased).timestamp() < EASED_HOURS * 3600:
+        return max(EASED_MIN, TICKET_EVERY_MIN)
     if src["name"] in w.get("sources", []) and watch_active(state):
         if state.get("source_errors", {}).get(src["name"], 0) >= 3:
             return max(3, w["every_min"])  # the site is pushing back: ease off
@@ -828,7 +845,14 @@ def source_failed(src, state, err):
     errors[name] = errors.get(name, 0) + 1
     since.setdefault(name, now_iso())
     print(f"  could not read ticket source #{C.TICKET_SOURCES.index(src) + 1} "
-          f"({type(err).__name__})", file=sys.stderr)
+          f"({type(err).__name__} {getattr(err, 'code', '')})", file=sys.stderr)
+    code = getattr(err, "code", None)
+    state.setdefault("source_error_codes", {})[name] = code or type(err).__name__
+    if code in LIMIT_CODES:
+        state.setdefault("source_eased", {})[name] = now_iso()
+        _SOURCES[name]["hold"] = time.time() + hold_seconds(err, errors[name])
+    why = (f" It is refusing automated reads (error {code}), so the bot is checking less often."
+           if code in LIMIT_CODES else "")
     w = getattr(C, "WATCH", None) or {}
     down_min = (time.time() - datetime.fromisoformat(since[name]).timestamp()) / 60
     if name in w.get("sources", []) and watch_active(state):
@@ -840,7 +864,7 @@ def source_failed(src, state, err):
         warned[name] = now_iso()
         owner_post(f"⚠️ The bot hasn't been able to read **{name}**'s website for "
                    f"{down_min:.0f} minutes ({src.get('page') or src['url']}). "
-                   "Ticket alerts for it may be missed until it recovers, so check it by hand.")
+                   "Ticket alerts for it may be missed until it recovers, so check it by hand." + why)
 
 
 def read_sources(state):
@@ -849,6 +873,8 @@ def read_sources(state):
     errors = state.setdefault("source_errors", {})
     for src in C.TICKET_SOURCES:
         slot = _SOURCES.setdefault(src["name"], {"at": 0.0, "items": None, "read": None})
+        if time.time() < slot.get("hold", 0):
+            continue
         every = source_every_min(src, state) * 60
         if every and time.time() - slot["at"] < every - SLACK_S:
             continue
@@ -862,6 +888,7 @@ def read_sources(state):
                     near=[t for t in items if is_near_miss(t["title"])])
         errors[src["name"]] = 0
         state.get("source_fail_since", {}).pop(src["name"], None)
+        state.get("source_error_codes", {}).pop(src["name"], None)
         state.get("source_warned", {}).pop(src["name"], None)
 
 

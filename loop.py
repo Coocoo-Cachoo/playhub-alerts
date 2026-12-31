@@ -36,7 +36,8 @@ SAVE_EVERY_S = 30 * 60
 PUSH = os.environ.get("DRY_RUN") != "1" and os.environ.get("NO_PUSH") != "1"
 
 # Bookkeeping that changes every check; not worth a commit on its own.
-VOLATILE = {"runs", "channel_checked_at", "source_errors", "source_fail_since"}
+VOLATILE = {"runs", "channel_checked_at", "source_errors", "source_fail_since",
+            "source_error_codes"}
 VOLATILE_LQ = {"last_check", "last_edit"}
 
 

@@ -867,6 +867,22 @@ def source_failed(src, state, err):
                    "Ticket alerts for it may be missed until it recovers, so check it by hand." + why)
 
 
+CALENDAR_ALONE_MIN = 5
+
+
+def read_calendars_alone(state):
+    """The event calendars are on another site, so they're still read while the
+    shop itself is failing. Only the calendars: no shop page is opened."""
+    for src in C.TICKET_SOURCES:
+        slot = _SOURCES.get(src["name"]) or {}
+        if not state.get("source_errors", {}).get(src["name"]) or \
+                time.time() - slot.get("cal_at", 0) < CALENDAR_ALONE_MIN * 60 - SLACK_S:
+            continue
+        slot["cal_at"] = time.time()
+        for cal in src.get("calendars", []):
+            calendar_links(cal)
+
+
 def read_sources(state):
     """Reads the ticket sites that are due. A site that fails keeps its last
     good listings, so an outage never looks like tickets selling out."""
@@ -890,6 +906,7 @@ def read_sources(state):
         state.get("source_fail_since", {}).pop(src["name"], None)
         state.get("source_error_codes", {}).pop(src["name"], None)
         state.get("source_warned", {}).pop(src["name"], None)
+    read_calendars_alone(state)
 
 
 def is_near_miss(title):
@@ -1030,7 +1047,7 @@ def watch_heads_up(state, tickets, big, unmatched):
         elif time.time() - down >= w.get("fail_warn_min", 10) * 60 and cal["name"] not in warned:
             warned[cal["name"]] = now_iso()
             owner_post(f"⚠️ The bot can't read **{display_name(cal['store'])}**'s event calendar "
-                       f"right now ({cal['page']}). It's still checking the ticket shop.")
+                       f"right now ({cal['page']}).")
     everything = list(tickets.values()) + list(big.values()) + unmatched
     for st in active:
         mine = [t for t in everything if starts(t["store"], [st])
